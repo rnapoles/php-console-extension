@@ -71,10 +71,16 @@ jobs:
         ts: [nts, ts]
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: repo
 
-      - name: Copy tests next to the extension sources
+      # php-windows-builder builds the extension found in the workspace root
+      # (it looks for config.w32 there), so lay the sources out flat.
+      - name: Prepare extension sources
         shell: pwsh
-        run: Copy-Item -Recurse tests extension/tests
+        run: |
+          Copy-Item -Recurse -Force repo/extension/* .
+          Copy-Item -Recurse -Force repo/tests tests
 
       - name: Build and test
         uses: php/php-windows-builder/extension@v1
@@ -82,7 +88,6 @@ jobs:
           php-version: ${{ matrix.php }}
           arch: x64
           ts: ${{ matrix.ts }}
-          ext-path: extension
           args: --enable-console=shared
           run-tests: true
 
