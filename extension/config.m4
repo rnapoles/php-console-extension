@@ -17,6 +17,7 @@ if test "$PHP_CONSOLE" != "no"; then
     php_console_enums.c \
     php_console_interface.c \
     php_console_capabilities.c \
+    php_console_key_event.c \
     php_console_object.c \
     platform/posix_common/posix_common.c \
     platform/linux/console_linux.c \
@@ -26,5 +27,5 @@ if test "$PHP_CONSOLE" != "no"; then
 
   PHP_NEW_EXTENSION(console, $console_sources, $ext_shared,, -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1)
   PHP_SUBST(CONSOLE_SHARED_LIBADD)
-  PHP_INSTALL_HEADERS([ext/console], [php_console.h php_console_arginfo.h php_console_backend.h php_console_enums.h php_console_interface.h php_console_object.h])
+  PHP_INSTALL_HEADERS([ext/console], [php_console.h php_console_arginfo.h php_console_backend.h php_console_enums.h php_console_interface.h php_console_key_event.h php_console_object.h])
 fi

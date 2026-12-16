@@ -549,12 +549,9 @@ static zend_long win_read_char(console_object *obj)
 	}
 }
 
-static zend_long win_read_key(console_object *obj)
+static zend_long win_vk_to_key(WORD vk)
 {
-	KEY_EVENT_RECORD ev;
-	if (!win_next_key_event(obj, &ev)) return CONSOLE_KEY_UNKNOWN;
-
-	switch (ev.wVirtualKeyCode) {
+	switch (vk) {
 		case VK_RETURN: return CONSOLE_KEY_ENTER;
 		case VK_ESCAPE: return CONSOLE_KEY_ESCAPE;
 		case VK_TAB: return CONSOLE_KEY_TAB;
@@ -583,6 +580,78 @@ static zend_long win_read_key(console_object *obj)
 		case VK_F12: return CONSOLE_KEY_F12;
 		default: return CONSOLE_KEY_UNKNOWN;
 	}
+}
+
+/* Keys that only change modifier/lock state and never produce input. */
+static bool win_is_modifier_vk(WORD vk)
+{
+	return vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_CAPITAL
+		|| vk == VK_NUMLOCK || vk == VK_SCROLL || vk == VK_LWIN || vk == VK_RWIN;
+}
+
+static bool win_read_event(console_object *obj, console_key_event_t *ev)
+{
+	KEY_EVENT_RECORD kev;
+	DWORD state;
+	WCHAR ch;
+
+	do {
+		if (!win_next_key_event(obj, &kev)) return false;
+	} while (win_is_modifier_vk(kev.wVirtualKeyCode));
+
+	state = kev.dwControlKeyState;
+	ch = kev.uChar.UnicodeChar;
+
+	ev->key = win_vk_to_key(kev.wVirtualKeyCode);
+	ev->codepoint = -1;
+	ev->shift = (state & SHIFT_PRESSED) != 0;
+	ev->alt = (state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+	ev->ctrl = (state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+
+	/* AltGr is reported as Ctrl+Alt: when it produced a character it is
+	 * not a modifier combination. */
+	if (ch != 0 && (state & RIGHT_ALT_PRESSED) && (state & LEFT_CTRL_PRESSED)) {
+		ev->alt = false;
+		ev->ctrl = false;
+	}
+
+	if (ev->key != CONSOLE_KEY_UNKNOWN) {
+		return true;
+	}
+
+	if (ch >= 0xD800 && ch <= 0xDBFF) {
+		/* High surrogate: the low half arrives as the next key event. */
+		KEY_EVENT_RECORD low;
+		if (win_next_key_event(obj, &low)
+			&& low.uChar.UnicodeChar >= 0xDC00 && low.uChar.UnicodeChar <= 0xDFFF) {
+			ev->codepoint = 0x10000 + (((zend_long) ch - 0xD800) << 10)
+				+ ((zend_long) low.uChar.UnicodeChar - 0xDC00);
+		}
+		return true;
+	}
+
+	if (ch >= 1 && ch <= 26) {
+		ev->ctrl = true;
+		ev->codepoint = 'a' + ch - 1;
+	} else if (ch >= 27 && ch < 32) {
+		ev->ctrl = true;
+		ev->codepoint = ch + 64;
+	} else if (ch != 0) {
+		ev->codepoint = ch;
+	} else if (ev->ctrl) {
+		WORD vk = kev.wVirtualKeyCode;
+		if (vk >= 'A' && vk <= 'Z') ev->codepoint = vk - 'A' + 'a';
+		else if (vk >= '0' && vk <= '9') ev->codepoint = vk;
+		else if (vk == VK_SPACE) ev->codepoint = ' ';
+	}
+	return true;
+}
+
+static zend_long win_read_key(console_object *obj)
+{
+	console_key_event_t ev;
+	if (!win_read_event(obj, &ev)) return CONSOLE_KEY_UNKNOWN;
+	return ev.key;
 }
 
 static bool win_key_available(console_object *obj)
@@ -809,6 +878,7 @@ static const console_backend_t windows_backend = {
 
 	.read_char = win_read_char,
 	.read_key = win_read_key,
+	.read_event = win_read_event,
 	.key_available = win_key_available,
 
 	.enable_raw_mode = win_enable_raw_mode,

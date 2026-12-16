@@ -49,6 +49,7 @@ void posix_common_set_bg_color(console_object *obj, zend_long color);
 
 zend_long posix_common_read_char(console_object *obj);
 zend_long posix_common_read_key(console_object *obj);
+bool posix_common_read_event(console_object *obj, console_key_event_t *ev);
 bool posix_common_key_available(console_object *obj);
 
 bool posix_common_enable_raw_mode(console_object *obj);

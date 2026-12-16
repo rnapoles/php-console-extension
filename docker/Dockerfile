@@ -1,5 +1,6 @@
 ARG PHP_VERSION=8.3
-FROM php:${PHP_VERSION}-cli
+ARG PHP_VARIANT=cli
+FROM php:${PHP_VERSION}-${PHP_VARIANT}
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends $PHPIZE_DEPS bash less gdb valgrind \

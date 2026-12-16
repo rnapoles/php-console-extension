@@ -16,6 +16,7 @@
 #include "php_console_interface.h"
 #include "php_console_enums.h"
 #include "php_console_capabilities.h"
+#include "php_console_key_event.h"
 #include "php_console_arginfo.h"
 #include "zend_exceptions.h"
 #include "zend_smart_str.h"
@@ -286,6 +287,21 @@ static PHP_METHOD(Console, read)
 	ZEND_PARSE_PARAMETERS_NONE();
 	CONSOLE_REQUIRE(obj->backend->read_char, "read()");
 	RETURN_LONG(obj->backend->read_char(obj));
+}
+
+static PHP_METHOD(Console, readEvent)
+{
+	console_object *obj = CONSOLE_THIS();
+	console_key_event_t ev;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->read_event, "readEvent()");
+	if (!obj->backend->read_event(obj, &ev)) {
+		/* EOF or read error: same convention as readKey() (Key::UNKNOWN). */
+		ev.key = CONSOLE_KEY_UNKNOWN;
+		ev.codepoint = -1;
+		ev.ctrl = ev.alt = ev.shift = false;
+	}
+	RETURN_OBJ(php_console_key_event_create(&ev));
 }
 
 static PHP_METHOD(Console, readKey)
@@ -689,6 +705,7 @@ static const zend_function_entry console_class_methods[] = {
 
 	PHP_ME(Console, read, ai_ret_int, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	PHP_ME(Console, readKey, ai_ret_key, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, readEvent, ai_ret_key_event, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	PHP_ME(Console, keyAvailable, ai_ret_bool, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	PHP_ME(Console, readLine, ai_readLine, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	PHP_ME(Console, readPassword, ai_readLine, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

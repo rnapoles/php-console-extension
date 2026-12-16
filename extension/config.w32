@@ -7,7 +7,7 @@ if (PHP_CONSOLE != "no") {
 	// sources use termios/unistd and are not compilable with MSVC.
 	// `shared` is null so that --enable-console=shared produces php_console.dll.
 	EXTENSION("console", "console.c php_console_enums.c php_console_interface.c " +
-		"php_console_capabilities.c php_console_object.c " +
+		"php_console_capabilities.c php_console_key_event.c php_console_object.c " +
 		"platform\\windows\\console_windows.c",
 		null, "/I " + configure_module_dirname);
 	ADD_FLAG("CFLAGS_CONSOLE", "/I " + configure_module_dirname);

@@ -44,6 +44,7 @@ static const zend_function_entry console_interface_methods[] = {
 	/* Input handling */
 	ZEND_ABSTRACT_ME_WITH_FLAGS(ConsoleInterface, read, ai_ret_int, AB)
 	ZEND_ABSTRACT_ME_WITH_FLAGS(ConsoleInterface, readKey, ai_ret_key, AB)
+	ZEND_ABSTRACT_ME_WITH_FLAGS(ConsoleInterface, readEvent, ai_ret_key_event, AB)
 	ZEND_ABSTRACT_ME_WITH_FLAGS(ConsoleInterface, keyAvailable, ai_ret_bool, AB)
 	ZEND_ABSTRACT_ME_WITH_FLAGS(ConsoleInterface, readLine, ai_readLine, AB)
 	ZEND_ABSTRACT_ME_WITH_FLAGS(ConsoleInterface, readPassword, ai_readLine, AB)

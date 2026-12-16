@@ -60,6 +60,7 @@ static const console_backend_t linux_backend = {
 
 	.read_char = posix_common_read_char,
 	.read_key = posix_common_read_key,
+	.read_event = posix_common_read_event,
 	.key_available = posix_common_key_available,
 
 	.enable_raw_mode = posix_common_enable_raw_mode,

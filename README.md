@@ -103,6 +103,24 @@ try {
 }
 ```
 
+### Key events with modifiers
+
+```php
+<?php
+
+Console::enableRawMode();
+
+$event = Console::readEvent();
+
+if ($event->ctrl && $event->char === 'c') {
+    // Ctrl+C
+} elseif ($event->key === Key::LEFT && $event->shift) {
+    // Shift+Left
+} elseif ($event->char !== null) {
+    echo 'Typed: ', $event->char;
+}
+```
+
 ### Positioning and colors
 
 ```php
@@ -131,7 +149,7 @@ Everything is exposed as static methods on the final class `Console`, which impl
 | Cursor | `getCursorPosition`, `setCursorPosition`, `moveCursorUp/Down/Left/Right`, `moveCursorToStartOfLine`, `moveCursorToEndOfLine`, `saveCursorPosition`, `restoreCursorPosition`, `showCursor`, `hideCursor`, `isCursorVisible` |
 | Clearing | `clear`, `clearLine`, `clearToEndOfLine`, `clearToBeginningOfLine`, `clearToEndOfScreen`, `clearToBeginningOfScreen` |
 | Screen | `getSize`, `getWidth`, `getHeight`, `enterAlternateScreen`, `leaveAlternateScreen`, `setTitle`, `getTitle` |
-| Input | `read`, `readKey`, `keyAvailable`, `readLine`, `readPassword` |
+| Input | `read`, `readKey`, `readEvent`, `keyAvailable`, `readLine`, `readPassword` |
 | Input modes | `enableRawMode`, `disableRawMode`, `isRawMode`, `enableEcho`, `disableEcho`, `setCanonicalMode` |
 | Capabilities | `getCapabilities`, `isInteractive` |
 
@@ -140,6 +158,7 @@ Supporting types:
 - `Color`: int-backed enum with 16 colors plus `DEFAULT`.
 - `TextAttribute`: string-backed enum (`BOLD`, `DIM`, `ITALIC`, `UNDERLINE`, `BLINK`, `REVERSE`, `STRIKETHROUGH`).
 - `Key`: enum of special keys (`ENTER`, `ESCAPE`, `TAB`, arrows, `F1` to `F12`, and so on).
+- `KeyEvent`: final readonly class returned by `readEvent()` with `?Key $key` (null for printable characters), `?string $char`, and `bool $ctrl`, `$alt`, `$shift`. On POSIX terminals `shift` is inferred for uppercase letters and for special keys; on Windows it reflects the real Shift state.
 - `ConsoleCapabilities`: final readonly class with boolean properties `color`, `color256`, `trueColor`, `unicode`, `mouse`, `alternateScreen`, `cursor`, `textAttributes`, `rawMode`.
 
 ## Running the tests

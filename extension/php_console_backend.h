@@ -40,6 +40,15 @@ typedef enum {
 	CONSOLE_MOVE_RIGHT
 } console_move_direction;
 
+/* One decoded keyboard event (see Console::readEvent()). */
+typedef struct _console_key_event {
+	zend_long key;        /* CONSOLE_KEY_* ; CONSOLE_KEY_UNKNOWN for printable characters */
+	zend_long codepoint;  /* Unicode codepoint of the typed character, -1 for special keys */
+	bool ctrl;
+	bool alt;
+	bool shift;
+} console_key_event_t;
+
 typedef struct _console_backend {
 	const char *name;
 
@@ -69,6 +78,7 @@ typedef struct _console_backend {
 	/* Input handling */
 	zend_long (*read_char)(console_object *obj);          /* codepoint or -1 */
 	zend_long (*read_key)(console_object *obj);            /* Key enum ordinal, see php_console_enums.h */
+	bool (*read_event)(console_object *obj, console_key_event_t *ev); /* false on EOF/error */
 	bool (*key_available)(console_object *obj);
 
 	/* Terminal modes */

@@ -182,19 +182,11 @@ void posix_common_set_bg_color(console_object *obj, zend_long color) { (void) ob
 /* Input handling                                                      */
 /* ------------------------------------------------------------------ */
 
-zend_long posix_common_read_char(console_object *obj)
+/* Given an already-read first byte, reads the rest of a UTF-8 sequence
+ * and returns the Unicode codepoint. */
+static zend_long posix_utf8_finish(unsigned char c)
 {
-	unsigned char c;
 	ssize_t n;
-	(void) obj;
-
-	do {
-		n = read(STDIN_FILENO, &c, 1);
-	} while (n < 0 && errno == EINTR);
-
-	if (n <= 0) {
-		return -1;
-	}
 
 	if (c < 0x80) {
 		return c;
@@ -223,6 +215,23 @@ zend_long posix_common_read_char(console_object *obj)
 	}
 }
 
+zend_long posix_common_read_char(console_object *obj)
+{
+	unsigned char c;
+	ssize_t n;
+	(void) obj;
+
+	do {
+		n = read(STDIN_FILENO, &c, 1);
+	} while (n < 0 && errno == EINTR);
+
+	if (n <= 0) {
+		return -1;
+	}
+
+	return posix_utf8_finish(c);
+}
+
 static bool posix_wait_readable(int fd, int timeout_ms)
 {
 	fd_set fds;
@@ -234,30 +243,61 @@ static bool posix_wait_readable(int fd, int timeout_ms)
 	return select(fd + 1, &fds, NULL, NULL, &tv) > 0;
 }
 
-zend_long posix_common_read_key(console_object *obj)
+/* xterm modifier parameter: 1 + (shift=1, alt=2, ctrl=4, meta=8). */
+static void posix_apply_modifier_param(console_key_event_t *ev, int m)
 {
-	zend_long c = posix_common_read_char(obj);
+	if (m > 1) {
+		m -= 1;
+		ev->shift = (m & 1) != 0;
+		ev->alt = (m & (2 | 8)) != 0;
+		ev->ctrl = (m & 4) != 0;
+	}
+}
 
+/* Maps an ASCII control byte (other than Enter/Tab/Backspace/Escape,
+ * handled by the caller) to Ctrl + character. */
+static void posix_set_ctrl_char(console_key_event_t *ev, unsigned char c)
+{
+	ev->ctrl = true;
+	if (c == 0) {
+		ev->codepoint = ' ';
+	} else if (c <= 26) {
+		ev->codepoint = 'a' + c - 1;
+	} else {
+		ev->codepoint = c + 64; /* 28..31 -> \ ] ^ _ */
+	}
+}
+
+bool posix_common_read_event(console_object *obj, console_key_event_t *ev)
+{
+	zend_long c;
+
+	ev->key = CONSOLE_KEY_UNKNOWN;
+	ev->codepoint = -1;
+	ev->ctrl = ev->alt = ev->shift = false;
+
+	c = posix_common_read_char(obj);
 	if (c == -1) {
-		return CONSOLE_KEY_UNKNOWN;
+		return false;
 	}
-	if (c == '\r' || c == '\n') {
-		return CONSOLE_KEY_ENTER;
-	}
-	if (c == '\t') {
-		return CONSOLE_KEY_TAB;
-	}
-	if (c == 127 || c == 8) {
-		return CONSOLE_KEY_BACKSPACE;
+	if (c == '\r' || c == '\n') { ev->key = CONSOLE_KEY_ENTER; return true; }
+	if (c == '\t') { ev->key = CONSOLE_KEY_TAB; return true; }
+	if (c == 127 || c == 8) { ev->key = CONSOLE_KEY_BACKSPACE; return true; }
+	if (c < 32 && c != 0x1b) {
+		posix_set_ctrl_char(ev, (unsigned char) c);
+		return true;
 	}
 	if (c != 0x1b) {
-		return CONSOLE_KEY_UNKNOWN;
+		ev->codepoint = c;
+		ev->shift = (c >= 'A' && c <= 'Z'); /* inferred, terminals do not report Shift */
+		return true;
 	}
 
-	/* Possible escape sequence: CSI (\x1b[...) or SS3 (\x1bO...). If
-	 * nothing follows within a short window, it was a bare Escape. */
+	/* ESC: either a bare Escape key, Alt + key, or the start of a CSI
+	 * (ESC [ ...) / SS3 (ESC O ...) sequence. */
 	if (!posix_wait_readable(STDIN_FILENO, 50)) {
-		return CONSOLE_KEY_ESCAPE;
+		ev->key = CONSOLE_KEY_ESCAPE;
+		return true;
 	}
 
 	{
@@ -267,12 +307,29 @@ zend_long posix_common_read_key(console_object *obj)
 		ssize_t n;
 
 		do { n = read(STDIN_FILENO, &b, 1); } while (n < 0 && errno == EINTR);
-		if (n <= 0) return CONSOLE_KEY_ESCAPE;
-		seq[len++] = b;
+		if (n <= 0) {
+			ev->key = CONSOLE_KEY_ESCAPE;
+			return true;
+		}
 
 		if (b != '[' && b != 'O') {
-			return CONSOLE_KEY_UNKNOWN;
+			/* Alt + key */
+			ev->alt = true;
+			if (b == 0x1b) { ev->key = CONSOLE_KEY_ESCAPE; }
+			else if (b == '\r' || b == '\n') { ev->key = CONSOLE_KEY_ENTER; }
+			else if (b == '\t') { ev->key = CONSOLE_KEY_TAB; }
+			else if (b == 127 || b == 8) { ev->key = CONSOLE_KEY_BACKSPACE; }
+			else if (b < 32) { posix_set_ctrl_char(ev, b); }
+			else if (b < 0x80) {
+				ev->codepoint = b;
+				ev->shift = (b >= 'A' && b <= 'Z');
+			} else {
+				ev->codepoint = posix_utf8_finish(b);
+			}
+			return true;
 		}
+
+		seq[len++] = b;
 
 		/* Read the rest of the sequence: digits/';' then a final letter/~ */
 		while (len < (int) sizeof(seq) - 1) {
@@ -283,43 +340,62 @@ zend_long posix_common_read_key(console_object *obj)
 			if (isalpha(b) || b == '~') break;
 		}
 
-		if (seq[0] == '[' || seq[0] == 'O') {
+		{
 			unsigned char final = seq[len - 1];
+			const char *params = (const char *) (seq + 1);
+			const char *semi = strchr(params, ';');
+			int code = atoi(params);
+
+			if (semi) {
+				posix_apply_modifier_param(ev, atoi(semi + 1));
+			}
+
 			switch (final) {
-				case 'A': return CONSOLE_KEY_UP;
-				case 'B': return CONSOLE_KEY_DOWN;
-				case 'C': return CONSOLE_KEY_RIGHT;
-				case 'D': return CONSOLE_KEY_LEFT;
-				case 'H': return CONSOLE_KEY_HOME;
-				case 'F': return CONSOLE_KEY_END;
-				case 'P': return CONSOLE_KEY_F1;
-				case 'Q': return CONSOLE_KEY_F2;
-				case 'R': return CONSOLE_KEY_F3;
-				case 'S': return CONSOLE_KEY_F4;
-				case '~': {
-					int code = atoi((char *) (seq + 1));
+				case 'A': ev->key = CONSOLE_KEY_UP; break;
+				case 'B': ev->key = CONSOLE_KEY_DOWN; break;
+				case 'C': ev->key = CONSOLE_KEY_RIGHT; break;
+				case 'D': ev->key = CONSOLE_KEY_LEFT; break;
+				case 'H': ev->key = CONSOLE_KEY_HOME; break;
+				case 'F': ev->key = CONSOLE_KEY_END; break;
+				case 'P': ev->key = CONSOLE_KEY_F1; break;
+				case 'Q': ev->key = CONSOLE_KEY_F2; break;
+				case 'R': ev->key = CONSOLE_KEY_F3; break;
+				case 'S': ev->key = CONSOLE_KEY_F4; break;
+				case 'Z': ev->key = CONSOLE_KEY_TAB; ev->shift = true; break; /* Shift+Tab */
+				case '~':
 					switch (code) {
-						case 1: return CONSOLE_KEY_HOME;
-						case 2: return CONSOLE_KEY_INSERT;
-						case 3: return CONSOLE_KEY_DELETE;
-						case 4: return CONSOLE_KEY_END;
-						case 5: return CONSOLE_KEY_PAGE_UP;
-						case 6: return CONSOLE_KEY_PAGE_DOWN;
-						case 15: return CONSOLE_KEY_F5;
-						case 17: return CONSOLE_KEY_F6;
-						case 18: return CONSOLE_KEY_F7;
-						case 19: return CONSOLE_KEY_F8;
-						case 20: return CONSOLE_KEY_F9;
-						case 21: return CONSOLE_KEY_F10;
-						case 23: return CONSOLE_KEY_F11;
-						case 24: return CONSOLE_KEY_F12;
+						case 1: ev->key = CONSOLE_KEY_HOME; break;
+						case 2: ev->key = CONSOLE_KEY_INSERT; break;
+						case 3: ev->key = CONSOLE_KEY_DELETE; break;
+						case 4: ev->key = CONSOLE_KEY_END; break;
+						case 5: ev->key = CONSOLE_KEY_PAGE_UP; break;
+						case 6: ev->key = CONSOLE_KEY_PAGE_DOWN; break;
+						case 15: ev->key = CONSOLE_KEY_F5; break;
+						case 17: ev->key = CONSOLE_KEY_F6; break;
+						case 18: ev->key = CONSOLE_KEY_F7; break;
+						case 19: ev->key = CONSOLE_KEY_F8; break;
+						case 20: ev->key = CONSOLE_KEY_F9; break;
+						case 21: ev->key = CONSOLE_KEY_F10; break;
+						case 23: ev->key = CONSOLE_KEY_F11; break;
+						case 24: ev->key = CONSOLE_KEY_F12; break;
+						default: break;
 					}
-					return CONSOLE_KEY_UNKNOWN;
-				}
+					break;
+				default: break;
 			}
 		}
+		return true;
+	}
+}
+
+zend_long posix_common_read_key(console_object *obj)
+{
+	console_key_event_t ev;
+
+	if (!posix_common_read_event(obj, &ev)) {
 		return CONSOLE_KEY_UNKNOWN;
 	}
+	return ev.key;
 }
 
 bool posix_common_key_available(console_object *obj)

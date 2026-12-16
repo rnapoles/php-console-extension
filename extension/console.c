@@ -18,6 +18,7 @@
 #include "php_console_enums.h"
 #include "php_console_interface.h"
 #include "php_console_capabilities.h"
+#include "php_console_key_event.h"
 #include "php_console_object.h"
 
 ZEND_DECLARE_MODULE_GLOBALS(console)
@@ -41,6 +42,7 @@ PHP_MINIT_FUNCTION(console)
 	php_console_register_enums();
 	php_console_register_interface();
 	php_console_register_capabilities_class();
+	php_console_register_key_event_class();
 	php_console_register_console_class();
 	return SUCCESS;
 }

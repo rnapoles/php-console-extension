@@ -84,6 +84,25 @@ final readonly class ConsoleCapabilities
     ) {}
 }
 
+/**
+ * A decoded keyboard event returned by Console::readEvent().
+ *
+ * $key is the special key (arrows, Enter, F1..F12, ...), null for a printable
+ * character (see $char) and Key::UNKNOWN for an unrecognized key.
+ * On POSIX, $shift is only reported for special keys and inferred for
+ * uppercase ASCII letters; on Windows it reflects the Shift key state.
+ */
+final readonly class KeyEvent
+{
+    public function __construct(
+        public ?Key $key = null,
+        public ?string $char = null,
+        public bool $ctrl = false,
+        public bool $alt = false,
+        public bool $shift = false,
+    ) {}
+}
+
 interface ConsoleInterface
 {
     public static function clear(): void;
@@ -112,6 +131,7 @@ interface ConsoleInterface
 
     public static function read(): int;
     public static function readKey(): Key;
+    public static function readEvent(): KeyEvent;
     public static function keyAvailable(): bool;
     public static function readLine(): ?string;
     public static function readPassword(): ?string;

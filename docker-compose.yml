@@ -47,6 +47,16 @@ services:
       args:
         PHP_VERSION: "8.6"
 
+  php83-zts:
+    <<: *php-base
+    image: console-ext:php8.3-zts
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.3"
+        PHP_VARIANT: zts
+
   php-shell:
     <<: *php-base
     image: console-ext:php8.6
