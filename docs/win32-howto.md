@@ -7,7 +7,7 @@ A short guide to compiling `php_console.dll` with the PHP SDK and Visual Studio.
 | Tool | Notes |
 |------|-------|
 | **Visual Studio Build Tools** | Install the *Desktop development with C++* workload. The toolset must match your PHP build: **vs16** (VS 2019) for PHP 8.2/8.3, **vs17** (VS 2022) for PHP 8.4. |
-| **PHP for Windows** | Zip from <https://downloads.php.net/~windows/releases/>. Pick the exact version, **x64/x86**, and **TS/NTS** you will run the extension with. |
+| **PHP for Windows** | Zip from <https://windows.php.net/download>. Pick the exact version, **x64/x86**, and **TS/NTS** you will run the extension with. |
 | **PHP devel pack** | `php-devel-pack-<version>-<nts\|Win32>-<vsXX>-<arch>.zip` from the same page. It must match the PHP zip exactly. |
 | **PHP SDK binary tools** | <https://github.com/php/php-sdk-binary-tools> |
 | **Git** | Optional, used to clone the SDK. |
@@ -50,7 +50,9 @@ configure --enable-console=shared
 nmake
 ```
 
-`--enable-console=shared` is required to produce a loadable DLL. Without `=shared`, `config.w32` configures a static build.
+`--enable-console=shared` is required to produce a loadable DLL. The summary printed by `configure` must list `console` with mode **shared**. If it says `static`, no DLL is produced.
+
+If you ran `configure` before, clean up first: `nmake clean` (if a Makefile exists), `phpize --clean`, then repeat the commands above.
 
 The result is written to:
 
@@ -98,4 +100,5 @@ To try colors, cursor movement and raw mode interactively, run the scripts in `s
 - **`phpize` is not recognized**: the devel pack folder is not on `PATH`, or you are not inside the SDK shell.
 - **`The specified module could not be found` when loading**: the DLL does not match PHP's TS/NTS flavor, architecture, or VS toolset. Rebuild against the matching devel pack.
 - **`Unable to start`/`ZEND_MODULE_API_NO` mismatch**: the DLL was built against a different PHP minor version than the runtime. Rebuild with the matching devel pack.
+- **`configure` says `static` and `nmake` produces no DLL**: pass `--enable-console=shared` and make sure `config.w32` calls `EXTENSION(...)` with `null` (not `false`) as the `shared` argument.
 - **Clean rebuild**: run `nmake clean` and `phpize --clean`, then repeat step 4.
