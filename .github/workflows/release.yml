@@ -71,16 +71,12 @@ jobs:
         ts: [nts, ts]
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: repo
 
-      # php-windows-builder builds the extension found in the workspace root
-      # (it looks for config.w32 there), so lay the sources out flat.
-      - name: Prepare extension sources
+      # php-windows-builder expects config.w32 and the sources in the repository
+      # root, so flatten extension/ into the workspace (tests/ is already there).
+      - name: Move extension sources to the workspace root
         shell: pwsh
-        run: |
-          Copy-Item -Recurse -Force repo/extension/* .
-          Copy-Item -Recurse -Force repo/tests tests
+        run: Copy-Item -Path extension\* -Destination . -Recurse -Force
 
       - name: Build and test
         uses: php/php-windows-builder/extension@v1
