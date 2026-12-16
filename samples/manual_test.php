@@ -427,7 +427,7 @@ class ConsoleManualTester
         $md .= "- **Shared Library Loading:** The extension successfully exports `get_module` and loads cleanly into the Zend engine without heap corruption.\n";
         $md .= "- **Type & Interface Compatibility:** All `Console` methods match `ConsoleInterface` signatures and arginfo requirements.\n";
         $md .= "- **Readonly Support:** `ConsoleCapabilities` readonly semantics are enforced.\n";
-        $md .= "- **Interactive Input:** In headless/CI environments, interactive key-presses should be verified using an interactive TTY session (`docker compose run --rm php83-shell`).\n";
+        $md .= "- **Interactive Input:** In headless/CI environments, interactive key-presses should be verified using an interactive TTY session (`docker compose run --rm php-shell`).\n";
 
         file_put_contents($outputPath, $md);
         echo sprintf("\n[INFO] Test report written to: %s\n", $outputPath);

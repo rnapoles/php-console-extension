@@ -165,7 +165,7 @@ docker compose run --rm php84
 Containers always run Linux, so this checks the Linux backend and each supported PHP version only. To try raw mode, colors and cursor movement interactively (this needs a real TTY):
 
 ```sh
-docker compose run --rm php83-shell
+docker compose run --rm php-shell
 php -a
 ```
 
