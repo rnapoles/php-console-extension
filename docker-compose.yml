@@ -55,8 +55,8 @@ services:
       dockerfile: docker/Dockerfile
       args:
         PHP_VERSION: "8.6"
-    command: ["bash"]
-    stdin_open: true
-    tty: true
+    command: /usr/bin/bash
+    stdin_open: true # Equivalent to -i
+    tty: true        # Equivalent to -t
     volumes:
       - ./samples:/usr/src/console/samples:ro

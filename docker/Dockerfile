@@ -5,6 +5,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends $PHPIZE_DEPS bash less gdb valgrind \
     && rm -rf /var/lib/apt/lists/*
 
+RUN ln -sf /usr/bin/bash /bin/sh
+
 WORKDIR /usr/src/console
 
 COPY extension/ ./
