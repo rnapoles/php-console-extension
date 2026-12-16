@@ -79,8 +79,19 @@ jobs:
       - name: Prepare extension sources
         shell: pwsh
         run: |
-          Copy-Item -Recurse -Force repo/extension/* .
-          Copy-Item -Recurse -Force repo/tests tests
+          Get-ChildItem | Sort-Object LastWriteTime -Descending
+          # Locate config.w32 wherever it lives in the repository (extension/ or the root).
+          $cfg = Get-ChildItem -Path repo -Recurse -Filter config.w32 -File | Select-Object -First 1
+          if (-not $cfg) {
+            Get-ChildItem -Path repo -Recurse -File | Select-Object -First 50 -ExpandProperty FullName
+            throw "config.w32 was not found in the repository checkout. Is it committed?"
+          }
+          Write-Host "Extension sources: $($cfg.DirectoryName)"
+          Copy-Item -Recurse -Force "$($cfg.DirectoryName)\*" .
+          if ((Test-Path repo/tests) -and -not (Test-Path tests)) {
+            Copy-Item -Recurse -Force repo/tests tests
+          }
+          Get-ChildItem config.w32 | Out-Null
 
       - name: Build and test
         uses: php/php-windows-builder/extension@v1
