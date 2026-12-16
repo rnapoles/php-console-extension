@@ -3,16 +3,28 @@
 /*
  * console_windows.c
  *
- * Windows backend, built entirely on the native Windows Console API
- * (no dependency on the newer VT/ANSI escape-processing mode, so this
- * works unmodified on legacy `conhost.exe` as well as Windows
- * Terminal). Screen/cursor operations use GetConsoleScreenBufferInfo,
- * FillConsoleOutputCharacter/Attribute and SetConsoleCursorPosition;
- * colors and the supported text attributes (bold, underline, reverse)
- * are applied through the console attribute word via
- * SetConsoleTextAttribute; the alternate screen is implemented with a
- * genuine second screen buffer (CreateConsoleScreenBuffer /
- * SetConsoleActiveScreenBuffer) rather than emulated.
+ * Windows backend with two rendering modes, chosen once at init():
+ *
+ *  1. VT mode (preferred). At startup we try to enable
+ *     ENABLE_VIRTUAL_TERMINAL_PROCESSING on the output handle
+ *     (Windows 10 1511+ conhost, Windows Terminal). When that works,
+ *     colors, all seven text attributes, clearing, save/restore cursor
+ *     and the alternate screen (DEC private mode 1049) are driven with
+ *     ANSI escape sequences, exactly like the POSIX backend. This also
+ *     enables 256-color / true-color capable terminals.
+ *
+ *  2. Legacy mode (fallback). If VT processing cannot be enabled (old
+ *     Windows, or an unsupported host) or it is disabled with the
+ *     PHP_CONSOLE_NO_VT=1 environment variable, everything falls back to
+ *     the native Windows Console API: GetConsoleScreenBufferInfo,
+ *     FillConsoleOutputCharacter/Attribute, SetConsoleTextAttribute
+ *     (16 colors; bold, underline and reverse only) and a genuine
+ *     second screen buffer (CreateConsoleScreenBuffer /
+ *     SetConsoleActiveScreenBuffer) for the alternate screen.
+ *
+ * In both modes cursor positioning, window size, title, input and
+ * terminal modes use the native Console API, because it reports exact
+ * buffer coordinates and works on every supported Windows version.
  */
 
 #if defined(PHP_WIN32)
@@ -25,6 +37,10 @@
 #include <io.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+# define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
 
 typedef struct _win_backend_data {
 	HANDLE h_in;
@@ -39,11 +55,55 @@ typedef struct _win_backend_data {
 
 	COORD saved_cursor;
 	bool  cursor_saved;
+
+	bool  vt_enabled;      /* true when ANSI/VT output processing is active */
+	bool  vt_alt;          /* VT alternate screen (1049) currently active */
+	bool  vt_bold;         /* SGR 1 active (needed because SGR 22 clears bold and dim) */
+	bool  vt_dim;          /* SGR 2 active */
 } win_backend_data;
 
 static win_backend_data *wdata(console_object *obj)
 {
 	return (win_backend_data *) obj->backend_data;
+}
+
+/* ------------------------------------------------------------------ */
+/* VT (ANSI escape sequence) support                                    */
+/* ------------------------------------------------------------------ */
+
+static void win_vt_write(win_backend_data *d, const char *s, size_t len)
+{
+	DWORD written;
+	WriteConsoleA(d->h_out, s, (DWORD) len, &written, NULL);
+}
+
+#define WIN_VT(d, literal) win_vt_write((d), (literal), sizeof(literal) - 1)
+
+static bool win_try_enable_vt(win_backend_data *d)
+{
+	DWORD mode;
+	char buf[8];
+	DWORD n;
+
+	/* PHP_CONSOLE_NO_VT=1 forces the legacy API (useful for testing the
+	 * fallback). A value of "0" or an empty variable does not disable VT. */
+	n = GetEnvironmentVariableA("PHP_CONSOLE_NO_VT", buf, (DWORD) sizeof(buf));
+	if (n > 0 && !(n < sizeof(buf) && buf[0] == '0')) {
+		return false;
+	}
+
+	if (d->h_out_primary == NULL || d->h_out_primary == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	/* Fails when stdout is redirected to a file or pipe: not a console. */
+	if (!GetConsoleMode(d->h_out_primary, &mode)) {
+		return false;
+	}
+	if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) {
+		return true;
+	}
+	/* Fails with ERROR_INVALID_PARAMETER on Windows older than 10 1511. */
+	return SetConsoleMode(d->h_out_primary, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -92,6 +152,7 @@ static bool win_init(console_object *obj)
 	if (d->h_out != INVALID_HANDLE_VALUE) {
 		GetConsoleMode(d->h_out, &d->orig_out_mode);
 	}
+	d->vt_enabled = win_try_enable_vt(d);
 	if (GetConsoleScreenBufferInfo(d->h_out, &info)) {
 		d->default_attrs = info.wAttributes;
 		d->current_attrs = info.wAttributes;
@@ -109,6 +170,12 @@ static void win_shutdown(console_object *obj)
 	win_backend_data *d = wdata(obj);
 	if (!d) return;
 
+	if (d->vt_enabled) {
+		if (d->vt_alt) {
+			WIN_VT(d, "\x1b[?1049l");
+		}
+		WIN_VT(d, "\x1b[0m");
+	}
 	if (d->h_out_alt) {
 		SetConsoleActiveScreenBuffer(d->h_out_primary);
 		CloseHandle(d->h_out_alt);
@@ -123,6 +190,9 @@ static void win_shutdown(console_object *obj)
 			ci.bVisible = TRUE;
 			SetConsoleCursorInfo(d->h_out_primary, &ci);
 		}
+	}
+	if (d->vt_enabled) {
+		SetConsoleMode(d->h_out_primary, d->orig_out_mode);
 	}
 	free(d);
 	obj->backend_data = NULL;
@@ -143,6 +213,11 @@ static void win_fill_region(console_object *obj, COORD start, DWORD count)
 static void win_clear(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b[2J\x1b[H");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	COORD origin = {0, 0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
@@ -153,6 +228,11 @@ static void win_clear(console_object *obj)
 static void win_clear_line(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b[2K");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	COORD start;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
@@ -164,6 +244,11 @@ static void win_clear_line(console_object *obj)
 static void win_clear_to_eol(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b[0K");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	win_fill_region(obj, info.dwCursorPosition, (DWORD) (info.dwSize.X - info.dwCursorPosition.X));
@@ -172,6 +257,11 @@ static void win_clear_to_eol(console_object *obj)
 static void win_clear_to_bol(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b[1K");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	COORD start;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
@@ -183,6 +273,11 @@ static void win_clear_to_bol(console_object *obj)
 static void win_clear_to_eos(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b[0J");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	DWORD remaining;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
@@ -194,6 +289,11 @@ static void win_clear_to_eos(console_object *obj)
 static void win_clear_to_bos(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b[1J");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	COORD origin = {0, 0};
 	DWORD count;
@@ -218,6 +318,11 @@ static bool win_get_size(console_object *obj, int *width, int *height)
 static void win_save_cursor(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b" "7");
+		return;
+	}
 	CONSOLE_SCREEN_BUFFER_INFO info;
 	if (GetConsoleScreenBufferInfo(d->h_out, &info)) {
 		d->saved_cursor = info.dwCursorPosition;
@@ -228,6 +333,11 @@ static void win_save_cursor(console_object *obj)
 static void win_restore_cursor(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		WIN_VT(d, "\x1b" "8");
+		return;
+	}
 	if (d->cursor_saved) {
 		SetConsoleCursorPosition(d->h_out, d->saved_cursor);
 	}
@@ -237,6 +347,14 @@ static void win_enter_alt_screen(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
 	HANDLE alt;
+
+	if (d->vt_enabled) {
+		if (!d->vt_alt) {
+			WIN_VT(d, "\x1b[?1049h");
+			d->vt_alt = true;
+		}
+		return;
+	}
 
 	if (d->h_out_alt) return; /* already active */
 
@@ -253,6 +371,15 @@ static void win_enter_alt_screen(console_object *obj)
 static void win_leave_alt_screen(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		if (d->vt_alt) {
+			WIN_VT(d, "\x1b[?1049l");
+			d->vt_alt = false;
+		}
+		return;
+	}
+
 	if (!d->h_out_alt) return;
 	SetConsoleActiveScreenBuffer(d->h_out_primary);
 	CloseHandle(d->h_out_alt);
@@ -268,6 +395,31 @@ static void win_set_attribute(console_object *obj, const char *attr_name, bool e
 {
 	win_backend_data *d = wdata(obj);
 	WORD bit = 0;
+
+	if (d->vt_enabled) {
+		/* SGR 22 turns off both bold and dim, so the other one is
+		 * re-applied when only one of them is being disabled. */
+		if (strcmp(attr_name, "bold") == 0) {
+			d->vt_bold = enabled;
+			if (enabled) { WIN_VT(d, "\x1b[1m"); }
+			else { WIN_VT(d, "\x1b[22m"); if (d->vt_dim) WIN_VT(d, "\x1b[2m"); }
+		} else if (strcmp(attr_name, "dim") == 0) {
+			d->vt_dim = enabled;
+			if (enabled) { WIN_VT(d, "\x1b[2m"); }
+			else { WIN_VT(d, "\x1b[22m"); if (d->vt_bold) WIN_VT(d, "\x1b[1m"); }
+		} else if (strcmp(attr_name, "italic") == 0) {
+			if (enabled) WIN_VT(d, "\x1b[3m"); else WIN_VT(d, "\x1b[23m");
+		} else if (strcmp(attr_name, "underline") == 0) {
+			if (enabled) WIN_VT(d, "\x1b[4m"); else WIN_VT(d, "\x1b[24m");
+		} else if (strcmp(attr_name, "blink") == 0) {
+			if (enabled) WIN_VT(d, "\x1b[5m"); else WIN_VT(d, "\x1b[25m");
+		} else if (strcmp(attr_name, "reverse") == 0) {
+			if (enabled) WIN_VT(d, "\x1b[7m"); else WIN_VT(d, "\x1b[27m");
+		} else if (strcmp(attr_name, "strikethrough") == 0) {
+			if (enabled) WIN_VT(d, "\x1b[9m"); else WIN_VT(d, "\x1b[29m");
+		}
+		return;
+	}
 
 	/* The legacy console attribute word only natively supports bold
 	 * (intensity), underline and reverse video. dim/italic/blink/
@@ -288,6 +440,13 @@ static void win_set_attribute(console_object *obj, const char *attr_name, bool e
 static void win_reset_attributes(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+
+	if (d->vt_enabled) {
+		d->vt_bold = false;
+		d->vt_dim = false;
+		WIN_VT(d, "\x1b[0m");
+		return;
+	}
 	d->current_attrs = d->default_attrs;
 	SetConsoleTextAttribute(d->h_out, d->current_attrs);
 }
@@ -316,6 +475,25 @@ static void win_apply_color(console_object *obj, zend_long color, bool backgroun
 	WORD bg_mask = BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE | BACKGROUND_INTENSITY;
 	WORD mask = background ? bg_mask : fg_mask;
 	WORD value;
+
+	if (d->vt_enabled) {
+		char seq[16];
+		int code;
+		int len;
+
+		if (color == CONSOLE_COLOR_DEFAULT) {
+			code = background ? 49 : 39;
+		} else if (color >= CONSOLE_COLOR_BLACK && color <= CONSOLE_COLOR_WHITE) {
+			code = (background ? 40 : 30) + (int) (color - CONSOLE_COLOR_BLACK);
+		} else if (color >= CONSOLE_COLOR_BRIGHT_BLACK && color <= CONSOLE_COLOR_BRIGHT_WHITE) {
+			code = (background ? 100 : 90) + (int) (color - CONSOLE_COLOR_BRIGHT_BLACK);
+		} else {
+			return;
+		}
+		len = _snprintf(seq, sizeof(seq), "\x1b[%dm", code);
+		if (len > 0) win_vt_write(d, seq, (size_t) len);
+		return;
+	}
 
 	d->current_attrs &= (WORD) ~mask;
 
@@ -553,13 +731,16 @@ static void win_get_capabilities(console_object *obj, php_console_caps_t *caps)
 	memset(caps, 0, sizeof(*caps));
 
 	caps->color = _isatty(_fileno(stdout)) != 0;
-	caps->color256 = false;   /* legacy console attribute word: 16 colors only */
-	caps->true_color = false;
+	/* VT mode: the host understands 256-color and 24-bit SGR sequences
+	 * (Windows 10 1703+ / Windows Terminal). Legacy mode: the console
+	 * attribute word only has 16 colors. */
+	caps->color256 = caps->color && d->vt_enabled;
+	caps->true_color = caps->color && d->vt_enabled;
 	caps->unicode = true;     /* we read/write via the *W console APIs */
 	caps->mouse = caps->color;
 	caps->alternate_screen = caps->color; /* CreateConsoleScreenBuffer works whenever we have a real console */
 	caps->cursor = caps->color;
-	caps->text_attributes = caps->color; /* bold/underline/reverse only, see win_set_attribute() */
+	caps->text_attributes = caps->color; /* VT: all 7 attributes; legacy: bold/underline/reverse only */
 	caps->raw_mode = d->h_in != INVALID_HANDLE_VALUE;
 }
 

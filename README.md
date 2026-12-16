@@ -211,8 +211,7 @@ Linux, macOS and FreeBSD are all POSIX terminals driven by `termios(3)` and ANSI
 
 ## Known limitations
 
-- **Windows colors**: the legacy console API is used instead of VT escape codes, so only the classic 16-color palette is available. `trueColor` and `color256` report `false` on Windows.
-- **Windows attributes**: only `BOLD`, `UNDERLINE` and `REVERSE` are supported natively. `DIM`, `ITALIC`, `BLINK` and `STRIKETHROUGH` are silently ignored.
+- **Windows VT mode**: on Windows 10 (1511 and later) the backend enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` and uses ANSI escape sequences, giving all seven text attributes and `color256` / `trueColor` capability reporting. On older systems, or when `PHP_CONSOLE_NO_VT=1` is set, it falls back to the legacy Console API: 16 colors only, and only `BOLD`, `UNDERLINE` and `REVERSE` attributes (the others are silently ignored).
 - **`getTitle()` on POSIX** always returns an empty string. Reading the title needs an escape-sequence round trip that many terminals disable for security reasons. Windows implements it natively.
 - **Capability detection on POSIX** is heuristic (based on `$TERM`, `$COLORTERM` and `$LANG`), because there is no portable way to ask a terminal. Tune `posix_common_get_capabilities` if the defaults don't match your terminal.
 - **macOS and FreeBSD** have not been tested (see [Tested platforms](#tested-platforms)).
