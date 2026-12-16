@@ -88,7 +88,12 @@ void posix_common_shutdown(console_object *obj)
 	if (data->raw_mode_active && data->termios_saved) {
 		tcsetattr(STDIN_FILENO, TCSANOW, &data->orig_termios);
 	}
-	posix_common_write("\x1b[?25h", 6); /* ensure cursor visible */
+	/* Only touch the terminal when the script left it modified, and never
+	 * write escape codes into pipes/files (they would end up in the
+	 * script's output, e.g. in PHPT tests or when redirecting to a log). */
+	if (!obj->cursor_visible && isatty(STDOUT_FILENO)) {
+		posix_common_write("\x1b[?25h", 6); /* make the cursor visible again */
+	}
 	pefree(data, 0);
 	obj->backend_data = NULL;
 }
