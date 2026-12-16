@@ -12,7 +12,9 @@ COPY tests/ ./tests/
 
 RUN phpize \
     && ./configure --enable-console \
-    && make -j"$(nproc)"
+    && make -j"$(nproc)" \
+    && make install \
+    && echo "extension=console.so" > /usr/local/etc/php/conf.d/99-console.ini
 
 ENV NO_INTERACTION=1 \
     REPORT_EXIT_STATUS=1 \

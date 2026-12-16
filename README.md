@@ -123,7 +123,7 @@ movement interactively (these need a real TTY), use:
 
 ```sh
 docker compose run --rm php83-shell
-php -d extension=/usr/src/console/modules/console.so -a
+php -a
 ```
 
 For macOS, FreeBSD and Windows, build and test natively per the sections

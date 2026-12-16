@@ -1,7 +1,5 @@
 x-php-base: &php-base
   working_dir: /usr/src/console
-  volumes:
-    - ./tests:/usr/src/console/tests:ro
 
 services:
   php82:
@@ -43,5 +41,4 @@ services:
     stdin_open: true
     tty: true
     volumes:
-      - ./tests:/usr/src/console/tests:ro
       - ./samples:/usr/src/console/samples:ro

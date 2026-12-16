@@ -1,0 +1,9 @@
+x64/*
+x86/*
+build/*
+config.nice.bat
+configure.bat
+configure.js
+Makefile
+Makefile.objects
+run-tests.php

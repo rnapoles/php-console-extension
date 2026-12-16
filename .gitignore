@@ -36,3 +36,7 @@ tests/*.php
 !tests/*.phpt
 tmp-php.ini
 /.php-version
+/extension/config.nice.bat
+/extension/configure.bat
+/extension/configure.js
+/extension/x64/Release_TS/resp
