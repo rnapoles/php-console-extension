@@ -95,6 +95,30 @@ php run-tests.php -P ..\tests\*.phpt
 
 To try colors, cursor movement and raw mode interactively, run the scripts in `samples\` from a real console window (Windows Terminal or `conhost`).
 
+## Windows rendering modes
+
+At startup the extension tries to enable ANSI/VT output processing on the console. When that works (Windows 10 1511+, Windows Terminal), colors and text attributes are rendered with escape sequences and `Console::getCapabilities()` reports `color256` and `trueColor`. Otherwise it falls back to the legacy Console API (16 colors; bold, underline and reverse only).
+
+To force the legacy mode, for example to test the fallback:
+
+```bat
+set PHP_CONSOLE_NO_VT=1
+php samples\interactive_demo.php
+```
+
+### Verifying VT mode
+
+The PHPT tests run with redirected output, so they can only check the no-console path (`006-*.phpt`, `007-*.phpt`). To verify the real VT rendering, run the manual check in a real console window:
+
+```bat
+php tests\manual\04_windows_vt_mode.php
+
+set PHP_CONSOLE_NO_VT=1
+php tests\manual\04_windows_vt_mode.php --legacy
+```
+
+The first run must report `ALL CHECKS PASSED` with VT enabled, the second with the legacy fallback.
+
 ## Troubleshooting
 
 - **`phpize` is not recognized**: the devel pack folder is not on `PATH`, or you are not inside the SDK shell.
