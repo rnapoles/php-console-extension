@@ -1,143 +1,30 @@
-# console - a cross-platform terminal extension for PHP
+# php-console
 
-A cross-platform PHP extension providing native terminal control and advanced console capabilities, 
-including cursor manipulation, colors, text attributes, keyboard input, terminal modes, screen management,
-and capability detection. Designed to simplify the development of interactive CLI and TUI applications
-on Windows, Linux, and macOS.
+**A native terminal API for PHP.** Colors, cursor control, raw keyboard input and terminal info, in one static class that works the same way on Linux and Windows (and, untested, macOS and FreeBSD).
 
+If you have used `System.Console` in C#, the API will feel familiar:
 
 ```php
-class Console
-{
-    public static function clear(): void;
-    public static function clearLine(): void;
-    public static function clearToEndOfLine(): void;
-    public static function clearToBeginningOfLine(): void;
-    public static function clearToEndOfScreen(): void;
-    public static function clearToBeginningOfScreen(): void;
+<?php
 
-    /** @return array{width: int, height: int} */
-    public static function getSize(): array;
-    public static function getWidth(): int;
-    public static function getHeight(): int;
-
-    public static function saveCursorPosition(): void;
-    public static function restoreCursorPosition(): void;
-    public static function enterAlternateScreen(): void;
-    public static function leaveAlternateScreen(): void;
-
-    public static function setAttribute(TextAttribute $attribute, bool $enabled): void;
-    public static function resetAttributes(): void;
-    public static function setForegroundColor(Color $color): void;
-    public static function getForegroundColor(): Color;
-    public static function setBackgroundColor(Color $color): void;
-    public static function getBackgroundColor(): Color;
-
-    public static function read(): int;
-    public static function readKey(): Key;
-    public static function keyAvailable(): bool;
-    public static function readLine(): ?string;
-    public static function readPassword(): ?string;
-
-    public static function enableRawMode(): void;
-    public static function disableRawMode(): void;
-    public static function isRawMode(): bool;
-    public static function enableEcho(): void;
-    public static function disableEcho(): void;
-    public static function setCanonicalMode(bool $enabled): void;
-
-    /** @return array{x: int, y: int} */
-    public static function getCursorPosition(): array;
-    public static function setCursorPosition(int $x, int $y): void;
-    public static function moveCursorUp(int $count = 1): void;
-    public static function moveCursorDown(int $count = 1): void;
-    public static function moveCursorLeft(int $count = 1): void;
-    public static function moveCursorRight(int $count = 1): void;
-    public static function moveCursorToStartOfLine(): void;
-    public static function moveCursorToEndOfLine(): void;
-    public static function showCursor(): void;
-    public static function hideCursor(): void;
-    public static function isCursorVisible(): bool;
-
-    public static function getCapabilities(): ConsoleCapabilities;
-    public static function isInteractive(): bool;
-
-    public static function write(string $text): void;
-    public static function writeLine(string $text): void;
-    public static function flush(): void;
-
-    public static function setTitle(string $title): void;
-    public static function getTitle(): string;
-    public static function beep(): void;
-}
-```
-
-Sample:
-```php
 Console::setForegroundColor(Color::BRIGHT_CYAN);
 Console::writeLine('Hello from C!');
 Console::resetAttributes();
 
-$caps = Console::getCapabilities();
-if ($caps->trueColor) {
-    // ...
+if (Console::getCapabilities()->trueColor) {
+    Console::writeLine('This terminal supports 24-bit color.');
 }
 ```
 
-## Project layout
+## Features
 
-```
-console.c                      module entry (MINIT/MSHUTDOWN/MINFO)
-php_console.h                  module header, globals
-php_console_backend.h          the platform "vtable" every OS implements
-php_console_enums.{c,h}        Color, TextAttribute, Key enum registration
-php_console_interface.{c,h}    ConsoleInterface registration
-php_console_capabilities.{c,h} ConsoleCapabilities (final readonly class)
-php_console_object.{c,h}       Console (final class implements ConsoleInterface) -
-                                100% platform-agnostic; only ever calls obj->backend->*
-console.stub.php               reference stub for IDEs / static analysis (not loaded)
-
-platform/posix_common/              shared termios + ANSI/VT100 layer (Linux/macOS/FreeBSD)
-platform/linux/console_linux.c      Linux backend: binds posix_common + Linux-only capability tweaks
-platform/macos/console_macos.c      macOS backend: binds posix_common + iTerm2/Terminal.app tweaks
-platform/freebsd/console_freebsd.c  FreeBSD backend: binds posix_common + syscons/vt tweaks
-platform/windows/console_windows.c  Windows backend: native Win32 Console API, no POSIX code at all
-
-tests/*.phpt                   PHPT test suite (works headless, no TTY required)
-docker-compose.yml, docker/    containerized build+test matrix (Linux only, see below)
-```
-
-Each operating system's implementation lives in its own file and folder, as
-requested. Linux, macOS and FreeBSD share ~95% of their logic (they're all
-POSIX terminals driven by `termios(3)` and ANSI/VT100 escape sequences), so
-that shared code lives once in `platform/posix_common/` and each OS file wires it
-into its own `console_backend_t` and only overrides the handful of things
-that are genuinely platform-specific (capability detection quirks). Windows
-shares nothing with the POSIX files - it's a self-contained implementation on
-top of the native Win32 Console API (`GetConsoleScreenBufferInfo`,
-`SetConsoleTextAttribute`, `ReadConsoleInputW`, `CreateConsoleScreenBuffer`
-for a genuine alternate screen buffer, etc.), so it keeps working unmodified
-on the legacy `conhost.exe` console, not just Windows Terminal.
-
-`php_console_object.c` (the `Console` class) never contains an `#ifdef` for
-any operating system - it is written once against the `console_backend_t`
-vtable in `php_console_backend.h`, and the correct backend is selected at
-**compile time** (each OS file guards its `php_console_get_backend()`
-definition with `#if defined(__linux__)` / `__APPLE__` / `__FreeBSD__` /
-`PHP_WIN32`, so only the one matching the build host actually compiles in).
-
-## Requirements
-
-- **PHP >= 8.2.** The specification uses a class-level `readonly` modifier
-  (`final readonly class ConsoleCapabilities`), which the Zend Engine only
-  supports from PHP 8.2 onward (native enums, used throughout, need 8.1+).
-  If you truly need PHP 8.0/8.1 support, the only change required is
-  dropping the class-level `readonly` keyword in favor of `public readonly`
-  on each promoted property in `php_console_capabilities.c` - everything
-  else in the codebase is already 8.1-compatible.
-- A C compiler and the PHP development headers (`phpize`, `php-config`) on
-  Linux/macOS/FreeBSD, or a Visual Studio toolchain + the PHP SDK on
-  Windows.
+- **Colors and text attributes**: 16 colors for foreground and background; bold, dim, italic, underline, blink, reverse and strikethrough.
+- **Cursor control**: move, save/restore, show/hide, and read or set the position.
+- **Screen control**: clear the screen or a line (in any direction), alternate screen buffer.
+- **Keyboard input**: raw mode, no-echo and canonical modes, `readKey()` returning a `Key` enum (arrows, function keys, Home/End, and so on), password input.
+- **Capability detection**: ask the terminal whether it supports color, 256 colors, true color, Unicode, mouse, alternate screen and more.
+- **Terminal metadata**: width, height, title, bell and "is this an interactive terminal?".
+- **Safe by default**: the terminal state is restored when the script ends, even after an uncaught exception, so a crash won't leave your shell with invisible input.
 
 ## Tested platforms
 
@@ -148,14 +35,20 @@ definition with `#if defined(__linux__)` / `__APPLE__` / `__FreeBSD__` /
 | macOS | `platform/macos` (+ `posix_common`) | ⚠️ Not tested | Code is written but has never been built or run on macOS |
 | FreeBSD | `platform/freebsd` (+ `posix_common`) | ⚠️ Not tested | Code is written but has never been built or run on FreeBSD |
 
-The extension has been tested on **Linux and Windows only**. The macOS and
-FreeBSD backends share most of their logic with the Linux one through
-`posix_common`, so they are expected to work, but this has not been verified.
-Bug reports and patches for those platforms are welcome.
+The macOS and FreeBSD backends share most of their logic with the Linux one, so they are expected to work, but this has not been verified. Bug reports and patches for those platforms are welcome.
 
-## Building - Linux / macOS / FreeBSD
+## Requirements
+
+- **PHP 8.2 or newer.** The extension uses a class-level `readonly` class (`ConsoleCapabilities`), which the engine supports from 8.2.
+- A C compiler and the PHP development tools (`phpize`, `php-config`) on Linux, macOS and FreeBSD.
+- On Windows: Visual Studio Build Tools and the PHP SDK.
+
+## Installation
+
+### Linux / macOS / FreeBSD
 
 ```sh
+cd extension
 phpize
 ./configure --enable-console
 make -j"$(nproc)"
@@ -163,32 +56,94 @@ sudo make install
 echo "extension=console.so" | sudo tee /etc/php/8.3/cli/conf.d/99-console.ini
 ```
 
-(Adjust the `conf.d` path for your distribution/PHP version, or add the
-`extension=console.so` line to your `php.ini` directly.)
+Adjust the `conf.d` path for your distribution and PHP version, or add `extension=console.so` to your `php.ini` directly. Verify with `php -m | grep console`.
 
-## Building - Windows
+### Windows
 
-Using the [PHP SDK for Windows](https://github.com/php/php-sdk-binary-tools)
-and a matching Visual Studio Build Tools installation:
+Follow the step-by-step guide in [docs/win32-howto.md](docs/win32-howto.md). In short:
 
 ```bat
+cd extension
 phpize
-configure --enable-console
+configure --enable-console=shared
 nmake
-nmake install
 ```
 
-Then add `extension=php_console.dll` to `php.ini`.
+Then copy `php_console.dll` to your PHP `ext` folder and add `extension=php_console.dll` to `php.ini`.
 
-## Testing
+## Usage
+
+### Reading keys
+
+```php
+<?php
+
+Console::enableRawMode();
+Console::hideCursor();
+
+try {
+    Console::writeLine('Press arrow keys, or ESC to quit.');
+
+    while (($key = Console::readKey()) !== Key::ESCAPE) {
+        Console::writeLine('You pressed: ' . $key->name);
+    }
+} finally {
+    Console::showCursor();
+    Console::disableRawMode();
+}
+```
+
+### Positioning and colors
+
+```php
+<?php
+
+Console::clear();
+Console::setCursorPosition(10, 5);
+
+Console::setAttribute(TextAttribute::BOLD, true);
+Console::setForegroundColor(Color::BRIGHT_YELLOW);
+Console::setBackgroundColor(Color::BLUE);
+Console::write(' Hello ');
+Console::resetAttributes();
+```
+
+More examples are in the [`samples/`](samples/) folder (`interactive_demo.php`, `console_shortcut_app.php`, and others). They need a real terminal.
+
+## API overview
+
+Everything is exposed as static methods on the final class `Console`, which implements `ConsoleInterface`. An IDE stub with full signatures is available in [`extension/console.stub.php`](extension/console.stub.php).
+
+| Area | Methods |
+|------|---------|
+| Output | `write`, `writeLine`, `flush`, `beep` |
+| Colors and attributes | `setForegroundColor`, `getForegroundColor`, `setBackgroundColor`, `getBackgroundColor`, `setAttribute`, `resetAttributes` |
+| Cursor | `getCursorPosition`, `setCursorPosition`, `moveCursorUp/Down/Left/Right`, `moveCursorToStartOfLine`, `moveCursorToEndOfLine`, `saveCursorPosition`, `restoreCursorPosition`, `showCursor`, `hideCursor`, `isCursorVisible` |
+| Clearing | `clear`, `clearLine`, `clearToEndOfLine`, `clearToBeginningOfLine`, `clearToEndOfScreen`, `clearToBeginningOfScreen` |
+| Screen | `getSize`, `getWidth`, `getHeight`, `enterAlternateScreen`, `leaveAlternateScreen`, `setTitle`, `getTitle` |
+| Input | `read`, `readKey`, `keyAvailable`, `readLine`, `readPassword` |
+| Input modes | `enableRawMode`, `disableRawMode`, `isRawMode`, `enableEcho`, `disableEcho`, `setCanonicalMode` |
+| Capabilities | `getCapabilities`, `isInteractive` |
+
+Supporting types:
+
+- `Color`: int-backed enum with 16 colors plus `DEFAULT`.
+- `TextAttribute`: string-backed enum (`BOLD`, `DIM`, `ITALIC`, `UNDERLINE`, `BLINK`, `REVERSE`, `STRIKETHROUGH`).
+- `Key`: enum of special keys (`ENTER`, `ESCAPE`, `TAB`, arrows, `F1` to `F12`, and so on).
+- `ConsoleCapabilities`: final readonly class with boolean properties `color`, `color256`, `trueColor`, `unicode`, `mouse`, `alternateScreen`, `cursor`, `textAttributes`, `rawMode`.
+
+## Running the tests
+
+The PHPT suite runs without a TTY.
 
 ### Native
 
 ```sh
-make test TESTS=tests/
+cd extension
+make test TESTS=../tests/
 ```
 
-### Docker (Linux backend, PHP 8.2 / 8.3 / 8.4 matrix)
+### Docker (Linux, PHP 8.2 / 8.3 / 8.4)
 
 ```sh
 docker compose build
@@ -197,65 +152,53 @@ docker compose run --rm php83
 docker compose run --rm php84
 ```
 
-Docker containers run Linux regardless of the host OS, so this exercises the
-Linux backend only - it's meant for quick regression testing of the shared
-POSIX logic and of each supported PHP version, not for verifying macOS,
-FreeBSD or Windows behavior. To manually try raw mode, colors and cursor
-movement interactively (these need a real TTY), use:
+Containers always run Linux, so this checks the Linux backend and each supported PHP version only. To try raw mode, colors and cursor movement interactively (this needs a real TTY):
 
 ```sh
 docker compose run --rm php83-shell
 php -a
 ```
 
-For macOS, FreeBSD and Windows, build and test natively per the sections
-above - there is no practical way to exercise BSD's `syscons`/`vt` console,
-Apple's Terminal.app/iTerm2, or the Win32 Console API from inside a Linux
-container.
+The extension is already installed and enabled inside the image, and the test suite can be run from the shell with `php run-tests.php tests/`.
 
-## Design notes / trade-offs
+## Project layout
 
-- **Windows uses the legacy console attribute API, not VT escape codes.**
-  This means colors are limited to the classic 16-color palette (no 256-color
-  or true-color support on Windows) but the extension works unmodified on
-  every supported Windows console host, old and new, with no feature
-  detection required. `ConsoleCapabilities::$trueColor` and `$color256`
-  correctly report `false` on Windows for this reason.
-- Of the seven `TextAttribute` cases, Windows' console API only has native
-  support for `BOLD` (intensity), `UNDERLINE` and `REVERSE`; `DIM`, `ITALIC`,
-  `BLINK` and `STRIKETHROUGH` are silently no-ops there - a genuine platform
-  limitation of the legacy console, not a bug.
-- `Console::getTitle()` returns an empty string on POSIX platforms. Querying
-  a terminal's title requires an escape-sequence round-trip
-  (`\x1b[21t`) that many terminal emulators intentionally disable by
-  default for security reasons (a program could otherwise scrape the title
-  bar for sensitive info echoed there by other tools). Windows implements
-  `getTitle()` natively via `GetConsoleTitleW` since that's a plain,
-  side-effect-free API call there.
-- Security: raw-mode/echo state is always restored on object destruction
-  (even if a script forgets to call `disableRawMode()`/`enableEcho()`
-  before exiting or throws an exception), so a crashing script can't leave
-  the user's shell in a broken (invisible-input) state. Terminal writes go
-  through bounded, `EINTR`-safe I/O helpers rather than raw unchecked
-  `printf`.
+```
+.
+├── extension/                 C sources (run phpize here)
+│   ├── console.c              module entry (MINIT / MSHUTDOWN / MINFO)
+│   ├── php_console_object.c   the Console class, platform-agnostic
+│   ├── php_console_enums.c    Color, TextAttribute, Key
+│   ├── php_console_interface.c
+│   ├── php_console_capabilities.c
+│   ├── php_console_backend.h  the "vtable" every OS implements
+│   ├── console.stub.php       IDE stub (not loaded at runtime)
+│   ├── config.m4              build config for Linux / macOS / FreeBSD
+│   ├── config.w32             build config for Windows
+│   └── platform/
+│       ├── posix_common/      shared termios + ANSI/VT100 layer
+│       ├── linux/
+│       ├── macos/
+│       ├── freebsd/
+│       └── windows/           Win32 Console API, no POSIX code
+├── tests/                     PHPT tests (no TTY needed)
+├── samples/                   interactive demos
+├── docs/win32-howto.md        Windows build guide
+├── docker/Dockerfile
+└── docker-compose.yml         PHP 8.2 / 8.3 / 8.4 test matrix + shell
+```
 
-## Honest limitations of this deliverable
+## How it works
 
-This extension was authored and reviewed for correctness against the Zend
-Engine APIs.
-Before relying on it:
+`Console` never contains an `#ifdef` for an operating system. It is written once against the `console_backend_t` table in `php_console_backend.h`, and the matching backend is chosen at compile time (each platform file guards its `php_console_get_backend()` with `__linux__`, `__APPLE__`, `__FreeBSD__` or `PHP_WIN32`).
 
-1. Build it with `phpize && ./configure --enable-console && make` (or the
-   Docker Compose setup above) and fix any compiler errors - the code
-   follows the current Zend internals API shape (PHP 8.2/8.3) closely, but
-   internal enum-registration APIs (`zend_register_internal_enum`,
-   `zend_enum_add_case`, `zend_enum_get_case_cstr` in
-   `php_console_enums.c`) have had minor signature changes across PHP minor
-   versions and are the most likely spot to need a small adjustment for
-   your exact target version.
-2. Run `make test` / the Docker matrix and work through any failures.
-3. `ConsoleCapabilities`'s mouse/alternate-screen/color detection on POSIX
-   (`posix_common_get_capabilities`) is heuristic (based on `$TERM`,
-   `$COLORTERM`, `$LANG`) since there is no single portable API to query
-   these from the terminal driver - tune the heuristics for the terminals
-   you specifically care about if the defaults don't match your environment.
+Linux, macOS and FreeBSD are all POSIX terminals driven by `termios(3)` and ANSI/VT100 escape sequences, so that shared code lives once in `platform/posix_common/` and each OS file only adds its own capability tweaks. Windows shares nothing with them: it talks directly to the Win32 Console API, so it also works on the legacy `conhost.exe`, not only on Windows Terminal.
+
+## Known limitations
+
+- **Windows colors**: the legacy console API is used instead of VT escape codes, so only the classic 16-color palette is available. `trueColor` and `color256` report `false` on Windows.
+- **Windows attributes**: only `BOLD`, `UNDERLINE` and `REVERSE` are supported natively. `DIM`, `ITALIC`, `BLINK` and `STRIKETHROUGH` are silently ignored.
+- **`getTitle()` on POSIX** always returns an empty string. Reading the title needs an escape-sequence round trip that many terminals disable for security reasons. Windows implements it natively.
+- **Capability detection on POSIX** is heuristic (based on `$TERM`, `$COLORTERM` and `$LANG`), because there is no portable way to ask a terminal. Tune `posix_common_get_capabilities` if the defaults don't match your terminal.
+- **macOS and FreeBSD** have not been tested (see [Tested platforms](#tested-platforms)).
+- **Internal enum API**: `php_console_enums.c` uses `zend_register_internal_enum`, `zend_enum_add_case` and `zend_enum_get_case_cstr`, whose signatures have changed slightly between PHP minor versions. If you target a PHP version other than 8.2 to 8.4, this is the first place to look if the build fails.
