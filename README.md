@@ -37,6 +37,8 @@ if (Console::getCapabilities()->trueColor) {
 
 The macOS and FreeBSD backends share most of their logic with the Linux one, so they are expected to work, but this has not been verified. Bug reports and patches for those platforms are welcome.
 
+A GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds and tests the extension on Linux, Windows, macOS and FreeBSD for PHP 8.2 / 8.3 / 8.4. The macOS and FreeBSD jobs are marked experimental (they don't fail the build) until they pass consistently.
+
 ## Requirements
 
 - **PHP 8.2 or newer.** The extension uses a class-level `readonly` class (`ConsoleCapabilities`), which the engine supports from 8.2.

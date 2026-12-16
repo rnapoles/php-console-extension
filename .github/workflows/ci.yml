@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NO_INTERACTION: "1"
+  REPORT_EXIT_STATUS: "1"
+
+jobs:
+  linux:
+    name: Linux / PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: phpize, php-config
+          coverage: none
+
+      - name: Build
+        working-directory: extension
+        run: |
+          phpize
+          ./configure --enable-console
+          make -j"$(nproc)"
+
+      - name: Test
+        working-directory: extension
+        run: |
+          cp -r ../tests ./tests
+          make test TESTS=tests/
+
+      - name: Show failures
+        if: failure()
+        run: |
+          find extension/tests -name '*.diff' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+
+  windows:
+    name: Windows / PHP ${{ matrix.php }} ${{ matrix.ts }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "8.3", "8.4"]
+        ts: [nts, ts]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Copy tests next to the extension sources
+        shell: pwsh
+        run: Copy-Item -Recurse tests extension/tests
+
+      - name: Build and test
+        uses: php/php-windows-builder/extension@v1
+        with:
+          php-version: ${{ matrix.php }}
+          arch: x64
+          ts: ${{ matrix.ts }}
+          ext-path: extension
+          args: --enable-console=shared
+          run-tests: true
+
+  macos:
+    name: macOS / PHP ${{ matrix.php }} (experimental)
+    runs-on: macos-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: phpize, php-config
+          coverage: none
+
+      - name: Build
+        working-directory: extension
+        run: |
+          phpize
+          ./configure --enable-console
+          make -j"$(sysctl -n hw.ncpu)"
+
+      - name: Test
+        working-directory: extension
+        run: |
+          cp -r ../tests ./tests
+          make test TESTS=tests/
+
+      - name: Show failures
+        if: failure()
+        run: |
+          find extension/tests -name '*.diff' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+
+  freebsd:
+    name: FreeBSD ${{ matrix.freebsd }} / PHP ${{ matrix.php }} (experimental)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        freebsd: ["14.2"]
+        php: ["82", "83", "84"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test in a FreeBSD VM
+        uses: cross-platform-actions/action@v0.27.0
+        with:
+          operating_system: freebsd
+          architecture: x86-64
+          version: ${{ matrix.freebsd }}
+          shell: sh
+          run: |
+            set -e
+            sudo pkg install -y php${{ matrix.php }} autoconf gmake
+            cd extension
+            phpize
+            ./configure --enable-console
+            gmake -j2
+            cp -r ../tests ./tests
+            gmake test TESTS=tests/ NO_INTERACTION=1 REPORT_EXIT_STATUS=1 || { find tests -name '*.diff' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \; ; exit 1; }
