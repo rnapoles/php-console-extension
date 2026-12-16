@@ -1,0 +1,658 @@
+/* console extension for PHP (c) 2026 Reinier Nápoles Martínez <rnapoles86@gmail.com> */
+
+/*
+ * console_windows.c
+ *
+ * Windows backend, built entirely on the native Windows Console API
+ * (no dependency on the newer VT/ANSI escape-processing mode, so this
+ * works unmodified on legacy `conhost.exe` as well as Windows
+ * Terminal). Screen/cursor operations use GetConsoleScreenBufferInfo,
+ * FillConsoleOutputCharacter/Attribute and SetConsoleCursorPosition;
+ * colors and the supported text attributes (bold, underline, reverse)
+ * are applied through the console attribute word via
+ * SetConsoleTextAttribute; the alternate screen is implemented with a
+ * genuine second screen buffer (CreateConsoleScreenBuffer /
+ * SetConsoleActiveScreenBuffer) rather than emulated.
+ */
+
+#if defined(PHP_WIN32)
+
+#include "console_windows.h"
+#include "php_console_object.h"
+#include "php_console_enums.h"
+
+#include <windows.h>
+#include <io.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct _win_backend_data {
+	HANDLE h_in;
+	HANDLE h_out;          /* currently active output handle */
+	HANDLE h_out_primary;  /* the real console screen buffer */
+	HANDLE h_out_alt;      /* alternate screen buffer, or NULL */
+
+	DWORD orig_in_mode;
+	DWORD orig_out_mode;
+	WORD  default_attrs;
+	WORD  current_attrs;
+
+	COORD saved_cursor;
+	bool  cursor_saved;
+} win_backend_data;
+
+static win_backend_data *wdata(console_object *obj)
+{
+	return (win_backend_data *) obj->backend_data;
+}
+
+/* ------------------------------------------------------------------ */
+/* UTF-8 <-> UTF-16 helpers (PHP strings here are treated as UTF-8)   */
+/* ------------------------------------------------------------------ */
+
+static wchar_t *utf8_to_wide(const char *s)
+{
+	int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+	wchar_t *w;
+	if (wlen <= 0) return NULL;
+	w = (wchar_t *) malloc((size_t) wlen * sizeof(wchar_t));
+	if (!w) return NULL;
+	MultiByteToWideChar(CP_UTF8, 0, s, -1, w, wlen);
+	return w;
+}
+
+static zend_string *wide_to_utf8(const wchar_t *w)
+{
+	int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+	zend_string *s;
+	if (len <= 0) return NULL;
+	s = zend_string_alloc((size_t) len - 1, 0);
+	WideCharToMultiByte(CP_UTF8, 0, w, -1, ZSTR_VAL(s), len, NULL, NULL);
+	ZSTR_VAL(s)[ZSTR_LEN(s)] = '\0';
+	return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                            */
+/* ------------------------------------------------------------------ */
+
+static bool win_init(console_object *obj)
+{
+	win_backend_data *d = calloc(1, sizeof(win_backend_data));
+	CONSOLE_SCREEN_BUFFER_INFO info;
+
+	d->h_in = GetStdHandle(STD_INPUT_HANDLE);
+	d->h_out_primary = GetStdHandle(STD_OUTPUT_HANDLE);
+	d->h_out = d->h_out_primary;
+	d->h_out_alt = NULL;
+
+	if (d->h_in != INVALID_HANDLE_VALUE) {
+		GetConsoleMode(d->h_in, &d->orig_in_mode);
+	}
+	if (d->h_out != INVALID_HANDLE_VALUE) {
+		GetConsoleMode(d->h_out, &d->orig_out_mode);
+	}
+	if (GetConsoleScreenBufferInfo(d->h_out, &info)) {
+		d->default_attrs = info.wAttributes;
+		d->current_attrs = info.wAttributes;
+	} else {
+		d->default_attrs = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+		d->current_attrs = d->default_attrs;
+	}
+
+	obj->backend_data = d;
+	return true;
+}
+
+static void win_shutdown(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	if (!d) return;
+
+	if (d->h_out_alt) {
+		SetConsoleActiveScreenBuffer(d->h_out_primary);
+		CloseHandle(d->h_out_alt);
+	}
+	if (d->h_in != INVALID_HANDLE_VALUE) {
+		SetConsoleMode(d->h_in, d->orig_in_mode);
+	}
+	SetConsoleTextAttribute(d->h_out_primary, d->default_attrs);
+	{
+		CONSOLE_CURSOR_INFO ci;
+		if (GetConsoleCursorInfo(d->h_out_primary, &ci)) {
+			ci.bVisible = TRUE;
+			SetConsoleCursorInfo(d->h_out_primary, &ci);
+		}
+	}
+	free(d);
+	obj->backend_data = NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Screen and terminal control                                         */
+/* ------------------------------------------------------------------ */
+
+static void win_fill_region(console_object *obj, COORD start, DWORD count)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD written;
+	FillConsoleOutputCharacterW(d->h_out, L' ', count, start, &written);
+	FillConsoleOutputAttribute(d->h_out, d->current_attrs, count, start, &written);
+}
+
+static void win_clear(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	COORD origin = {0, 0};
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	win_fill_region(obj, origin, (DWORD) info.dwSize.X * (DWORD) info.dwSize.Y);
+	SetConsoleCursorPosition(d->h_out, origin);
+}
+
+static void win_clear_line(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	COORD start;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	start.X = 0;
+	start.Y = info.dwCursorPosition.Y;
+	win_fill_region(obj, start, (DWORD) info.dwSize.X);
+}
+
+static void win_clear_to_eol(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	win_fill_region(obj, info.dwCursorPosition, (DWORD) (info.dwSize.X - info.dwCursorPosition.X));
+}
+
+static void win_clear_to_bol(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	COORD start;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	start.X = 0;
+	start.Y = info.dwCursorPosition.Y;
+	win_fill_region(obj, start, (DWORD) (info.dwCursorPosition.X + 1));
+}
+
+static void win_clear_to_eos(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	DWORD remaining;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	remaining = (DWORD) (info.dwSize.X - info.dwCursorPosition.X)
+		+ (DWORD) (info.dwSize.X) * (DWORD) (info.dwSize.Y - info.dwCursorPosition.Y - 1);
+	win_fill_region(obj, info.dwCursorPosition, remaining);
+}
+
+static void win_clear_to_bos(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	COORD origin = {0, 0};
+	DWORD count;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	count = (DWORD) info.dwSize.X * (DWORD) info.dwCursorPosition.Y + (DWORD) info.dwCursorPosition.X + 1;
+	win_fill_region(obj, origin, count);
+}
+
+static bool win_get_size(console_object *obj, int *width, int *height)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) {
+		*width = 80; *height = 24;
+		return false;
+	}
+	*width = info.srWindow.Right - info.srWindow.Left + 1;
+	*height = info.srWindow.Bottom - info.srWindow.Top + 1;
+	return true;
+}
+
+static void win_save_cursor(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (GetConsoleScreenBufferInfo(d->h_out, &info)) {
+		d->saved_cursor = info.dwCursorPosition;
+		d->cursor_saved = true;
+	}
+}
+
+static void win_restore_cursor(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	if (d->cursor_saved) {
+		SetConsoleCursorPosition(d->h_out, d->saved_cursor);
+	}
+}
+
+static void win_enter_alt_screen(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	HANDLE alt;
+
+	if (d->h_out_alt) return; /* already active */
+
+	alt = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+	if (alt == INVALID_HANDLE_VALUE) return;
+
+	SetConsoleTextAttribute(alt, d->current_attrs);
+	SetConsoleActiveScreenBuffer(alt);
+	d->h_out_alt = alt;
+	d->h_out = alt;
+}
+
+static void win_leave_alt_screen(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	if (!d->h_out_alt) return;
+	SetConsoleActiveScreenBuffer(d->h_out_primary);
+	CloseHandle(d->h_out_alt);
+	d->h_out_alt = NULL;
+	d->h_out = d->h_out_primary;
+}
+
+/* ------------------------------------------------------------------ */
+/* Text attributes / colors                                            */
+/* ------------------------------------------------------------------ */
+
+static void win_set_attribute(console_object *obj, const char *attr_name, bool enabled)
+{
+	win_backend_data *d = wdata(obj);
+	WORD bit = 0;
+
+	/* The legacy console attribute word only natively supports bold
+	 * (intensity), underline and reverse video. dim/italic/blink/
+	 * strikethrough have no console-API equivalent and are no-ops
+	 * here -- this is a genuine platform limitation, not an
+	 * oversight. */
+	if (strcmp(attr_name, "bold") == 0) bit = FOREGROUND_INTENSITY;
+	else if (strcmp(attr_name, "underline") == 0) bit = COMMON_LVB_UNDERSCORE;
+	else if (strcmp(attr_name, "reverse") == 0) bit = COMMON_LVB_REVERSE_VIDEO;
+	else return;
+
+	if (enabled) d->current_attrs |= bit;
+	else d->current_attrs &= (WORD) ~bit;
+
+	SetConsoleTextAttribute(d->h_out, d->current_attrs);
+}
+
+static void win_reset_attributes(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	d->current_attrs = d->default_attrs;
+	SetConsoleTextAttribute(d->h_out, d->current_attrs);
+}
+
+/* ANSI color index (0-7) -> base console color bits, shared by fg/bg. */
+static WORD win_base_color_bits(zend_long color_index, bool background)
+{
+	static const WORD bits[8] = {
+		0,                                                   /* BLACK */
+		FOREGROUND_RED,                                      /* RED */
+		FOREGROUND_GREEN,                                    /* GREEN */
+		FOREGROUND_RED | FOREGROUND_GREEN,                    /* YELLOW */
+		FOREGROUND_BLUE,                                     /* BLUE */
+		FOREGROUND_RED | FOREGROUND_BLUE,                     /* MAGENTA */
+		FOREGROUND_GREEN | FOREGROUND_BLUE,                   /* CYAN */
+		FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE,  /* WHITE */
+	};
+	WORD v = bits[color_index & 7];
+	return background ? (WORD) (v << 4) : v;
+}
+
+static void win_apply_color(console_object *obj, zend_long color, bool background)
+{
+	win_backend_data *d = wdata(obj);
+	WORD fg_mask = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
+	WORD bg_mask = BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE | BACKGROUND_INTENSITY;
+	WORD mask = background ? bg_mask : fg_mask;
+	WORD value;
+
+	d->current_attrs &= (WORD) ~mask;
+
+	if (color == CONSOLE_COLOR_DEFAULT) {
+		d->current_attrs |= (WORD) (d->default_attrs & mask);
+	} else if (color >= CONSOLE_COLOR_BLACK && color <= CONSOLE_COLOR_WHITE) {
+		value = win_base_color_bits(color, background);
+		d->current_attrs |= value;
+	} else if (color >= CONSOLE_COLOR_BRIGHT_BLACK && color <= CONSOLE_COLOR_BRIGHT_WHITE) {
+		value = win_base_color_bits(color - CONSOLE_COLOR_BRIGHT_BLACK, background);
+		value |= background ? BACKGROUND_INTENSITY : FOREGROUND_INTENSITY;
+		d->current_attrs |= value;
+	}
+
+	SetConsoleTextAttribute(d->h_out, d->current_attrs);
+}
+
+static void win_set_fg_color(console_object *obj, zend_long color) { win_apply_color(obj, color, false); }
+static void win_set_bg_color(console_object *obj, zend_long color) { win_apply_color(obj, color, true); }
+
+/* ------------------------------------------------------------------ */
+/* Input handling                                                      */
+/* ------------------------------------------------------------------ */
+
+static bool win_next_key_event(console_object *obj, KEY_EVENT_RECORD *out)
+{
+	win_backend_data *d = wdata(obj);
+	INPUT_RECORD rec;
+	DWORD read;
+
+	for (;;) {
+		if (!ReadConsoleInputW(d->h_in, &rec, 1, &read) || read == 0) {
+			return false;
+		}
+		if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
+			*out = rec.Event.KeyEvent;
+			return true;
+		}
+		/* Ignore mouse/window/focus events for read()/readKey(). */
+	}
+}
+
+static zend_long win_read_char(console_object *obj)
+{
+	KEY_EVENT_RECORD ev;
+	for (;;) {
+		if (!win_next_key_event(obj, &ev)) return -1;
+		if (ev.uChar.UnicodeChar != 0) {
+			return (zend_long) ev.uChar.UnicodeChar;
+		}
+		/* Pure navigation/function key with no character -- keep
+		 * waiting, since read() promises a character. */
+	}
+}
+
+static zend_long win_read_key(console_object *obj)
+{
+	KEY_EVENT_RECORD ev;
+	if (!win_next_key_event(obj, &ev)) return CONSOLE_KEY_UNKNOWN;
+
+	switch (ev.wVirtualKeyCode) {
+		case VK_RETURN: return CONSOLE_KEY_ENTER;
+		case VK_ESCAPE: return CONSOLE_KEY_ESCAPE;
+		case VK_TAB: return CONSOLE_KEY_TAB;
+		case VK_BACK: return CONSOLE_KEY_BACKSPACE;
+		case VK_DELETE: return CONSOLE_KEY_DELETE;
+		case VK_INSERT: return CONSOLE_KEY_INSERT;
+		case VK_HOME: return CONSOLE_KEY_HOME;
+		case VK_END: return CONSOLE_KEY_END;
+		case VK_PRIOR: return CONSOLE_KEY_PAGE_UP;
+		case VK_NEXT: return CONSOLE_KEY_PAGE_DOWN;
+		case VK_UP: return CONSOLE_KEY_UP;
+		case VK_DOWN: return CONSOLE_KEY_DOWN;
+		case VK_LEFT: return CONSOLE_KEY_LEFT;
+		case VK_RIGHT: return CONSOLE_KEY_RIGHT;
+		case VK_F1: return CONSOLE_KEY_F1;
+		case VK_F2: return CONSOLE_KEY_F2;
+		case VK_F3: return CONSOLE_KEY_F3;
+		case VK_F4: return CONSOLE_KEY_F4;
+		case VK_F5: return CONSOLE_KEY_F5;
+		case VK_F6: return CONSOLE_KEY_F6;
+		case VK_F7: return CONSOLE_KEY_F7;
+		case VK_F8: return CONSOLE_KEY_F8;
+		case VK_F9: return CONSOLE_KEY_F9;
+		case VK_F10: return CONSOLE_KEY_F10;
+		case VK_F11: return CONSOLE_KEY_F11;
+		case VK_F12: return CONSOLE_KEY_F12;
+		default: return CONSOLE_KEY_UNKNOWN;
+	}
+}
+
+static bool win_key_available(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD count = 0;
+	INPUT_RECORD peek[16];
+	DWORD n = 0;
+	DWORD i;
+
+	if (!GetNumberOfConsoleInputEvents(d->h_in, &count) || count == 0) {
+		return false;
+	}
+	/* Peek without consuming, since key_available() must not remove
+	 * events that read()/readKey() would otherwise see. */
+	if (!PeekConsoleInputW(d->h_in, peek, count < 16 ? count : 16, &n)) {
+		return false;
+	}
+	for (i = 0; i < n; i++) {
+		if (peek[i].EventType == KEY_EVENT && peek[i].Event.KeyEvent.bKeyDown) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal modes                                                      */
+/* ------------------------------------------------------------------ */
+
+static bool win_enable_raw_mode(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD mode;
+	if (!GetConsoleMode(d->h_in, &mode)) return false;
+	mode &= (DWORD) ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+	return SetConsoleMode(d->h_in, mode) != 0;
+}
+
+static bool win_disable_raw_mode(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	return SetConsoleMode(d->h_in, d->orig_in_mode) != 0;
+}
+
+static bool win_enable_echo(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD mode;
+	if (!GetConsoleMode(d->h_in, &mode)) return false;
+	mode |= ENABLE_ECHO_INPUT;
+	return SetConsoleMode(d->h_in, mode) != 0;
+}
+
+static bool win_disable_echo(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD mode;
+	if (!GetConsoleMode(d->h_in, &mode)) return false;
+	mode &= (DWORD) ~ENABLE_ECHO_INPUT;
+	return SetConsoleMode(d->h_in, mode) != 0;
+}
+
+static bool win_set_canonical_mode(console_object *obj, bool enabled)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD mode;
+	if (!GetConsoleMode(d->h_in, &mode)) return false;
+	if (enabled) mode |= ENABLE_LINE_INPUT;
+	else mode &= (DWORD) ~ENABLE_LINE_INPUT;
+	return SetConsoleMode(d->h_in, mode) != 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cursor manipulation                                                  */
+/* ------------------------------------------------------------------ */
+
+static bool win_get_cursor_position(console_object *obj, int *x, int *y)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) {
+		*x = 0; *y = 0;
+		return false;
+	}
+	*x = info.dwCursorPosition.X;
+	*y = info.dwCursorPosition.Y;
+	return true;
+}
+
+static void win_set_cursor_position(console_object *obj, int x, int y)
+{
+	win_backend_data *d = wdata(obj);
+	COORD c;
+	c.X = (SHORT) x;
+	c.Y = (SHORT) y;
+	SetConsoleCursorPosition(d->h_out, c);
+}
+
+static void win_move_cursor(console_object *obj, console_move_direction dir, int count)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	COORD c;
+	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
+	if (count <= 0) count = 1;
+	c = info.dwCursorPosition;
+	switch (dir) {
+		case CONSOLE_MOVE_UP: c.Y = (SHORT) (c.Y - count); break;
+		case CONSOLE_MOVE_DOWN: c.Y = (SHORT) (c.Y + count); break;
+		case CONSOLE_MOVE_LEFT: c.X = (SHORT) (c.X - count); break;
+		case CONSOLE_MOVE_RIGHT: c.X = (SHORT) (c.X + count); break;
+	}
+	if (c.X < 0) c.X = 0;
+	if (c.Y < 0) c.Y = 0;
+	SetConsoleCursorPosition(d->h_out, c);
+}
+
+static void win_show_cursor(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_CURSOR_INFO ci;
+	if (GetConsoleCursorInfo(d->h_out, &ci)) {
+		ci.bVisible = TRUE;
+		SetConsoleCursorInfo(d->h_out, &ci);
+	}
+}
+
+static void win_hide_cursor(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	CONSOLE_CURSOR_INFO ci;
+	if (GetConsoleCursorInfo(d->h_out, &ci)) {
+		ci.bVisible = FALSE;
+		SetConsoleCursorInfo(d->h_out, &ci);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Capabilities                                                        */
+/* ------------------------------------------------------------------ */
+
+static void win_get_capabilities(console_object *obj, php_console_caps_t *caps)
+{
+	win_backend_data *d = wdata(obj);
+	memset(caps, 0, sizeof(*caps));
+
+	caps->color = _isatty(_fileno(stdout)) != 0;
+	caps->color256 = false;   /* legacy console attribute word: 16 colors only */
+	caps->true_color = false;
+	caps->unicode = true;     /* we read/write via the *W console APIs */
+	caps->mouse = caps->color;
+	caps->alternate_screen = caps->color; /* CreateConsoleScreenBuffer works whenever we have a real console */
+	caps->cursor = caps->color;
+	caps->text_attributes = caps->color; /* bold/underline/reverse only, see win_set_attribute() */
+	caps->raw_mode = d->h_in != INVALID_HANDLE_VALUE;
+}
+
+static bool win_is_interactive(console_object *obj)
+{
+	(void) obj;
+	return _isatty(_fileno(stdin)) != 0 && _isatty(_fileno(stdout)) != 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal metadata                                                    */
+/* ------------------------------------------------------------------ */
+
+static void win_set_title(console_object *obj, const char *title)
+{
+	wchar_t *w = utf8_to_wide(title);
+	(void) obj;
+	if (!w) return;
+	SetConsoleTitleW(w);
+	free(w);
+}
+
+static zend_string *win_get_title(console_object *obj)
+{
+	wchar_t buf[1024];
+	DWORD n;
+	(void) obj;
+	n = GetConsoleTitleW(buf, sizeof(buf) / sizeof(buf[0]));
+	if (n == 0) return NULL;
+	return wide_to_utf8(buf);
+}
+
+static void win_beep(console_object *obj)
+{
+	win_backend_data *d = wdata(obj);
+	DWORD written;
+	WriteConsoleA(d->h_out, "\a", 1, &written, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Backend table                                                       */
+/* ------------------------------------------------------------------ */
+
+static const console_backend_t windows_backend = {
+	.name = "windows",
+
+	.init = win_init,
+	.shutdown = win_shutdown,
+
+	.clear = win_clear,
+	.clear_line = win_clear_line,
+	.clear_to_end_of_line = win_clear_to_eol,
+	.clear_to_beginning_of_line = win_clear_to_bol,
+	.clear_to_end_of_screen = win_clear_to_eos,
+	.clear_to_beginning_of_screen = win_clear_to_bos,
+	.get_size = win_get_size,
+	.save_cursor_position = win_save_cursor,
+	.restore_cursor_position = win_restore_cursor,
+	.enter_alternate_screen = win_enter_alt_screen,
+	.leave_alternate_screen = win_leave_alt_screen,
+
+	.set_attribute = win_set_attribute,
+	.reset_attributes = win_reset_attributes,
+	.set_foreground_color = win_set_fg_color,
+	.set_background_color = win_set_bg_color,
+
+	.read_char = win_read_char,
+	.read_key = win_read_key,
+	.key_available = win_key_available,
+
+	.enable_raw_mode = win_enable_raw_mode,
+	.disable_raw_mode = win_disable_raw_mode,
+	.enable_echo = win_enable_echo,
+	.disable_echo = win_disable_echo,
+	.set_canonical_mode = win_set_canonical_mode,
+
+	.get_cursor_position = win_get_cursor_position,
+	.set_cursor_position = win_set_cursor_position,
+	.move_cursor = win_move_cursor,
+	.show_cursor = win_show_cursor,
+	.hide_cursor = win_hide_cursor,
+
+	.get_capabilities = win_get_capabilities,
+	.is_interactive = win_is_interactive,
+
+	.set_title = win_set_title,
+	.get_title = win_get_title,
+	.beep = win_beep,
+};
+
+const console_backend_t *php_console_get_backend(void)
+{
+	return &windows_backend;
+}
+
+#endif /* PHP_WIN32 */

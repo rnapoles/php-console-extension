@@ -1,0 +1,738 @@
+/* console extension for PHP (c) 2026 Reinier Nápoles Martínez <rnapoles86@gmail.com> */
+
+/*
+ * php_console_object.c
+ *
+ * `final class Console implements ConsoleInterface`
+ *
+ * Every method here is a thin, platform-agnostic translation between
+ * PHP calling convention and the console_backend_t vtable. No #ifdef
+ * for any operating system appears in this file by design -- that is
+ * entirely contained in src/<os>/.
+ */
+
+#include "php_console.h"
+#include "php_console_object.h"
+#include "php_console_interface.h"
+#include "php_console_enums.h"
+#include "php_console_capabilities.h"
+#include "php_console_arginfo.h"
+#include "zend_exceptions.h"
+#include "zend_smart_str.h"
+#include "ext/standard/info.h"
+#include "SAPI.h"
+
+zend_class_entry *console_ce_Console;
+
+#define CONSOLE_THIS() php_console_get_instance()
+
+#define CONSOLE_REQUIRE(fnptr, label) \
+	do { \
+		if (!(fnptr)) { \
+			zend_throw_exception_ex(zend_ce_exception, 0, \
+				"%s is not supported by the console backend on this platform", (label)); \
+			RETURN_THROWS(); \
+		} \
+	} while (0)
+
+/* ------------------------------------------------------------------ */
+/* Instance lifecycle & state management                              */
+/* ------------------------------------------------------------------ */
+
+console_object *php_console_get_instance(void)
+{
+	console_object *obj = &CONSOLE_G(state);
+	if (!CONSOLE_G(initialized)) {
+		obj->backend = php_console_get_backend();
+		obj->backend_data = NULL;
+		obj->raw_mode = false;
+		obj->echo_enabled = true;
+		obj->canonical_mode = true;
+		obj->cursor_visible = true;
+		obj->fg_color = CONSOLE_COLOR_DEFAULT;
+		obj->bg_color = CONSOLE_COLOR_DEFAULT;
+
+		if (obj->backend && obj->backend->init) {
+			if (!obj->backend->init(obj)) {
+				php_error_docref(NULL, E_WARNING, "console: backend '%s' failed to initialize", obj->backend->name);
+			}
+		}
+		CONSOLE_G(initialized) = true;
+	}
+	return obj;
+}
+
+void php_console_rinit(void)
+{
+	CONSOLE_G(initialized) = false;
+	memset(&CONSOLE_G(state), 0, sizeof(console_object));
+}
+
+void php_console_rshutdown(void)
+{
+	if (CONSOLE_G(initialized)) {
+		console_object *obj = &CONSOLE_G(state);
+		if (obj->backend && obj->backend->shutdown) {
+			obj->backend->shutdown(obj);
+		}
+		CONSOLE_G(initialized) = false;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Screen and terminal control                                        */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, clear)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->clear, "clear()");
+	obj->backend->clear(obj);
+}
+
+static PHP_METHOD(Console, clearLine)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->clear_line, "clearLine()");
+	obj->backend->clear_line(obj);
+}
+
+static PHP_METHOD(Console, clearToEndOfLine)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->clear_to_end_of_line, "clearToEndOfLine()");
+	obj->backend->clear_to_end_of_line(obj);
+}
+
+static PHP_METHOD(Console, clearToBeginningOfLine)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->clear_to_beginning_of_line, "clearToBeginningOfLine()");
+	obj->backend->clear_to_beginning_of_line(obj);
+}
+
+static PHP_METHOD(Console, clearToEndOfScreen)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->clear_to_end_of_screen, "clearToEndOfScreen()");
+	obj->backend->clear_to_end_of_screen(obj);
+}
+
+static PHP_METHOD(Console, clearToBeginningOfScreen)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->clear_to_beginning_of_screen, "clearToBeginningOfScreen()");
+	obj->backend->clear_to_beginning_of_screen(obj);
+}
+
+static PHP_METHOD(Console, getSize)
+{
+	console_object *obj = CONSOLE_THIS();
+	int w = 80, h = 24;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_size, "getSize()");
+	obj->backend->get_size(obj, &w, &h);
+	array_init(return_value);
+	add_assoc_long(return_value, "width", w);
+	add_assoc_long(return_value, "height", h);
+}
+
+static PHP_METHOD(Console, getWidth)
+{
+	console_object *obj = CONSOLE_THIS();
+	int w = 80, h = 24;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_size, "getWidth()");
+	obj->backend->get_size(obj, &w, &h);
+	RETURN_LONG(w);
+}
+
+static PHP_METHOD(Console, getHeight)
+{
+	console_object *obj = CONSOLE_THIS();
+	int w = 80, h = 24;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_size, "getHeight()");
+	obj->backend->get_size(obj, &w, &h);
+	RETURN_LONG(h);
+}
+
+static PHP_METHOD(Console, saveCursorPosition)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->save_cursor_position, "saveCursorPosition()");
+	obj->backend->save_cursor_position(obj);
+}
+
+static PHP_METHOD(Console, restoreCursorPosition)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->restore_cursor_position, "restoreCursorPosition()");
+	obj->backend->restore_cursor_position(obj);
+}
+
+static PHP_METHOD(Console, enterAlternateScreen)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->enter_alternate_screen, "enterAlternateScreen()");
+	obj->backend->enter_alternate_screen(obj);
+}
+
+static PHP_METHOD(Console, leaveAlternateScreen)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->leave_alternate_screen, "leaveAlternateScreen()");
+	obj->backend->leave_alternate_screen(obj);
+}
+
+/* ------------------------------------------------------------------ */
+/* Text attributes                                                     */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, setAttribute)
+{
+	console_object *obj = CONSOLE_THIS();
+	zval *attribute;
+	bool enabled;
+	zval value;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_OBJECT_OF_CLASS(attribute, console_ce_TextAttribute)
+		Z_PARAM_BOOL(enabled)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->set_attribute, "setAttribute()");
+
+	php_console_enum_read_value(Z_OBJ_P(attribute), &value);
+	obj->backend->set_attribute(obj, Z_STRVAL(value), enabled);
+	zval_ptr_dtor(&value);
+}
+
+static PHP_METHOD(Console, resetAttributes)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->reset_attributes, "resetAttributes()");
+	obj->backend->reset_attributes(obj);
+	obj->fg_color = CONSOLE_COLOR_DEFAULT;
+	obj->bg_color = CONSOLE_COLOR_DEFAULT;
+}
+
+static PHP_METHOD(Console, setForegroundColor)
+{
+	console_object *obj = CONSOLE_THIS();
+	zval *color;
+	zval value;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJECT_OF_CLASS(color, console_ce_Color)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->set_foreground_color, "setForegroundColor()");
+
+	php_console_enum_read_value(Z_OBJ_P(color), &value);
+	obj->fg_color = Z_LVAL(value);
+	obj->backend->set_foreground_color(obj, obj->fg_color);
+}
+
+static PHP_METHOD(Console, getForegroundColor)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	RETURN_OBJ_COPY(php_console_color_case(obj->fg_color));
+}
+
+static PHP_METHOD(Console, setBackgroundColor)
+{
+	console_object *obj = CONSOLE_THIS();
+	zval *color;
+	zval value;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_OBJECT_OF_CLASS(color, console_ce_Color)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->set_background_color, "setBackgroundColor()");
+
+	php_console_enum_read_value(Z_OBJ_P(color), &value);
+	obj->bg_color = Z_LVAL(value);
+	obj->backend->set_background_color(obj, obj->bg_color);
+}
+
+static PHP_METHOD(Console, getBackgroundColor)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	RETURN_OBJ_COPY(php_console_color_case(obj->bg_color));
+}
+
+/* ------------------------------------------------------------------ */
+/* Input handling                                                      */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, read)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->read_char, "read()");
+	RETURN_LONG(obj->backend->read_char(obj));
+}
+
+static PHP_METHOD(Console, readKey)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_long key_id;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->read_key, "readKey()");
+	key_id = obj->backend->read_key(obj);
+	RETURN_OBJ_COPY(php_console_key_case((console_key_id) key_id));
+}
+
+static PHP_METHOD(Console, keyAvailable)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->key_available, "keyAvailable()");
+	RETURN_BOOL(obj->backend->key_available(obj));
+}
+
+/* Shared by readLine()/readPassword(): reads until \n, \r or EOF.
+ * Returns NULL (-> PHP null) on immediate EOF with no data read. */
+static zend_string *console_read_line_impl(console_object *obj, bool is_password)
+{
+	smart_str buf = {0};
+	zend_long c;
+	bool got_any = false;
+
+	if (is_password && obj->backend->disable_echo) {
+		obj->backend->disable_echo(obj);
+	}
+
+	while (obj->backend->read_char && (c = obj->backend->read_char(obj)) >= 0) {
+		got_any = true;
+		if (c == '\n' || c == '\r') {
+			break;
+		}
+		if (c < 0x80) {
+			smart_str_appendc(&buf, (char) c);
+		} else {
+			/* Re-encode the codepoint as UTF-8. */
+			char tmp[4];
+			int n = 0;
+			if (c < 0x800) {
+				tmp[n++] = (char) (0xC0 | (c >> 6));
+				tmp[n++] = (char) (0x80 | (c & 0x3F));
+			} else if (c < 0x10000) {
+				tmp[n++] = (char) (0xE0 | (c >> 12));
+				tmp[n++] = (char) (0x80 | ((c >> 6) & 0x3F));
+				tmp[n++] = (char) (0x80 | (c & 0x3F));
+			} else {
+				tmp[n++] = (char) (0xF0 | (c >> 18));
+				tmp[n++] = (char) (0x80 | ((c >> 12) & 0x3F));
+				tmp[n++] = (char) (0x80 | ((c >> 6) & 0x3F));
+				tmp[n++] = (char) (0x80 | (c & 0x3F));
+			}
+			smart_str_appendl(&buf, tmp, n);
+		}
+	}
+
+	if (is_password && obj->backend->enable_echo) {
+		obj->backend->enable_echo(obj);
+	}
+
+	if (!got_any) {
+		smart_str_free(&buf);
+		return NULL;
+	}
+
+	smart_str_0(&buf);
+	return buf.s;
+}
+
+static PHP_METHOD(Console, readLine)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_string *line;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->read_char, "readLine()");
+
+	line = console_read_line_impl(obj, false);
+	if (!line) {
+		RETURN_NULL();
+	}
+	RETURN_STR(line);
+}
+
+static PHP_METHOD(Console, readPassword)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_string *line;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->read_char, "readPassword()");
+
+	line = console_read_line_impl(obj, true);
+	if (!line) {
+		RETURN_NULL();
+	}
+	RETURN_STR(line);
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal modes                                                      */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, enableRawMode)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->enable_raw_mode, "enableRawMode()");
+	if (obj->backend->enable_raw_mode(obj)) {
+		obj->raw_mode = true;
+	}
+}
+
+static PHP_METHOD(Console, disableRawMode)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->disable_raw_mode, "disableRawMode()");
+	if (obj->backend->disable_raw_mode(obj)) {
+		obj->raw_mode = false;
+	}
+}
+
+static PHP_METHOD(Console, isRawMode)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	RETURN_BOOL(obj->raw_mode);
+}
+
+static PHP_METHOD(Console, enableEcho)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->enable_echo, "enableEcho()");
+	if (obj->backend->enable_echo(obj)) {
+		obj->echo_enabled = true;
+	}
+}
+
+static PHP_METHOD(Console, disableEcho)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->disable_echo, "disableEcho()");
+	if (obj->backend->disable_echo(obj)) {
+		obj->echo_enabled = false;
+	}
+}
+
+static PHP_METHOD(Console, setCanonicalMode)
+{
+	console_object *obj = CONSOLE_THIS();
+	bool enabled;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_BOOL(enabled)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->set_canonical_mode, "setCanonicalMode()");
+	if (obj->backend->set_canonical_mode(obj, enabled)) {
+		obj->canonical_mode = enabled;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Cursor manipulation                                                  */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, getCursorPosition)
+{
+	console_object *obj = CONSOLE_THIS();
+	int x = 0, y = 0;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_cursor_position, "getCursorPosition()");
+	obj->backend->get_cursor_position(obj, &x, &y);
+	array_init(return_value);
+	add_assoc_long(return_value, "x", x);
+	add_assoc_long(return_value, "y", y);
+}
+
+static PHP_METHOD(Console, setCursorPosition)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_long x, y;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_LONG(x)
+		Z_PARAM_LONG(y)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->set_cursor_position, "setCursorPosition()");
+	obj->backend->set_cursor_position(obj, (int) x, (int) y);
+}
+
+static void console_move_cursor(INTERNAL_FUNCTION_PARAMETERS, console_move_direction dir, const char *label)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_long count = 1;
+
+	ZEND_PARSE_PARAMETERS_START(0, 1)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG(count)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->move_cursor, label);
+	obj->backend->move_cursor(obj, dir, (int) count);
+}
+
+static PHP_METHOD(Console, moveCursorUp)
+{
+	console_move_cursor(INTERNAL_FUNCTION_PARAM_PASSTHRU, CONSOLE_MOVE_UP, "moveCursorUp()");
+}
+
+static PHP_METHOD(Console, moveCursorDown)
+{
+	console_move_cursor(INTERNAL_FUNCTION_PARAM_PASSTHRU, CONSOLE_MOVE_DOWN, "moveCursorDown()");
+}
+
+static PHP_METHOD(Console, moveCursorLeft)
+{
+	console_move_cursor(INTERNAL_FUNCTION_PARAM_PASSTHRU, CONSOLE_MOVE_LEFT, "moveCursorLeft()");
+}
+
+static PHP_METHOD(Console, moveCursorRight)
+{
+	console_move_cursor(INTERNAL_FUNCTION_PARAM_PASSTHRU, CONSOLE_MOVE_RIGHT, "moveCursorRight()");
+}
+
+static PHP_METHOD(Console, moveCursorToStartOfLine)
+{
+	console_object *obj = CONSOLE_THIS();
+	int x = 0, y = 0;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_cursor_position && obj->backend->set_cursor_position, "moveCursorToStartOfLine()");
+	obj->backend->get_cursor_position(obj, &x, &y);
+	obj->backend->set_cursor_position(obj, 0, y);
+}
+
+static PHP_METHOD(Console, moveCursorToEndOfLine)
+{
+	console_object *obj = CONSOLE_THIS();
+	int x = 0, y = 0, w = 80, h = 24;
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_cursor_position && obj->backend->set_cursor_position && obj->backend->get_size,
+		"moveCursorToEndOfLine()");
+	obj->backend->get_cursor_position(obj, &x, &y);
+	obj->backend->get_size(obj, &w, &h);
+	obj->backend->set_cursor_position(obj, w > 0 ? w - 1 : 0, y);
+}
+
+static PHP_METHOD(Console, showCursor)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->show_cursor, "showCursor()");
+	obj->backend->show_cursor(obj);
+	obj->cursor_visible = true;
+}
+
+static PHP_METHOD(Console, hideCursor)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->hide_cursor, "hideCursor()");
+	obj->backend->hide_cursor(obj);
+	obj->cursor_visible = false;
+}
+
+static PHP_METHOD(Console, isCursorVisible)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	RETURN_BOOL(obj->cursor_visible);
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal capabilities                                               */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, getCapabilities)
+{
+	console_object *obj = CONSOLE_THIS();
+	php_console_caps_t caps = {0};
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_capabilities, "getCapabilities()");
+	obj->backend->get_capabilities(obj, &caps);
+	RETURN_OBJ(php_console_capabilities_create(&caps));
+}
+
+static PHP_METHOD(Console, isInteractive)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->is_interactive, "isInteractive()");
+	RETURN_BOOL(obj->backend->is_interactive(obj));
+}
+
+/* ------------------------------------------------------------------ */
+/* Output                                                               */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, write)
+{
+	zend_string *text;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(text)
+	ZEND_PARSE_PARAMETERS_END();
+
+	PHPWRITE(ZSTR_VAL(text), ZSTR_LEN(text));
+}
+
+static PHP_METHOD(Console, writeLine)
+{
+	zend_string *text;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(text)
+	ZEND_PARSE_PARAMETERS_END();
+
+	PHPWRITE(ZSTR_VAL(text), ZSTR_LEN(text));
+	PHPWRITE("\n", 1);
+}
+
+static PHP_METHOD(Console, flush)
+{
+	ZEND_PARSE_PARAMETERS_NONE();
+	sapi_flush();
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal metadata                                                   */
+/* ------------------------------------------------------------------ */
+
+static PHP_METHOD(Console, setTitle)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_string *title;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_STR(title)
+	ZEND_PARSE_PARAMETERS_END();
+
+	CONSOLE_REQUIRE(obj->backend->set_title, "setTitle()");
+	obj->backend->set_title(obj, ZSTR_VAL(title));
+}
+
+static PHP_METHOD(Console, getTitle)
+{
+	console_object *obj = CONSOLE_THIS();
+	zend_string *title;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->get_title, "getTitle()");
+	title = obj->backend->get_title(obj);
+	if (!title) {
+		RETURN_EMPTY_STRING();
+	}
+	RETURN_STR(title);
+}
+
+static PHP_METHOD(Console, beep)
+{
+	console_object *obj = CONSOLE_THIS();
+	ZEND_PARSE_PARAMETERS_NONE();
+	CONSOLE_REQUIRE(obj->backend->beep, "beep()");
+	obj->backend->beep(obj);
+}
+
+/* ------------------------------------------------------------------ */
+/* Class registration                                                  */
+/* ------------------------------------------------------------------ */
+
+static const zend_function_entry console_class_methods[] = {
+	PHP_ME(Console, clear, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, clearLine, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, clearToEndOfLine, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, clearToBeginningOfLine, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, clearToEndOfScreen, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, clearToBeginningOfScreen, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, getSize, ai_ret_array, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, getWidth, ai_ret_int, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, getHeight, ai_ret_int, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, saveCursorPosition, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, restoreCursorPosition, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, enterAlternateScreen, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, leaveAlternateScreen, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, setAttribute, ai_setAttribute, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, resetAttributes, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, setForegroundColor, ai_setColor, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, getForegroundColor, ai_ret_color, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, setBackgroundColor, ai_setColor, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, getBackgroundColor, ai_ret_color, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, read, ai_ret_int, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, readKey, ai_ret_key, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, keyAvailable, ai_ret_bool, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, readLine, ai_readLine, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, readPassword, ai_readLine, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, enableRawMode, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, disableRawMode, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, isRawMode, ai_ret_bool, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, enableEcho, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, disableEcho, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, setCanonicalMode, ai_setCanonicalMode, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, getCursorPosition, ai_ret_array, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, setCursorPosition, ai_setCursorPosition, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, moveCursorUp, ai_moveCursor, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, moveCursorDown, ai_moveCursor, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, moveCursorLeft, ai_moveCursor, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, moveCursorRight, ai_moveCursor, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, moveCursorToStartOfLine, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, moveCursorToEndOfLine, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, showCursor, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, hideCursor, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, isCursorVisible, ai_ret_bool, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, getCapabilities, ai_ret_caps, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, isInteractive, ai_ret_bool, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, write, ai_write, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, writeLine, ai_write, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, flush, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_ME(Console, setTitle, ai_setTitle, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, getTitle, ai_ret_string, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	PHP_ME(Console, beep, ai_void, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+
+	PHP_FE_END
+};
+
+void php_console_register_console_class(void)
+{
+	zend_class_entry ce;
+
+	INIT_CLASS_ENTRY(ce, "Console", console_class_methods);
+	console_ce_Console = zend_register_internal_class(&ce);
+	console_ce_Console->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_EXPLICIT_ABSTRACT_CLASS;
+
+	zend_class_implements(console_ce_Console, 1, console_ce_ConsoleInterface);
+}
