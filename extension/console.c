@@ -22,14 +22,22 @@
 
 ZEND_DECLARE_MODULE_GLOBALS(console)
 
-static void php_console_globals_ctor(zend_console_globals *console_globals)
+/*
+ * Module globals constructor. In ZTS builds this runs once per thread and
+ * must prime the thread-local storage cache, otherwise CONSOLE_G() would
+ * dereference a NULL cache (config.m4 builds with
+ * -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1).
+ */
+static PHP_GINIT_FUNCTION(console)
 {
+#if defined(ZTS) && defined(COMPILE_DL_CONSOLE)
+	ZEND_TSRMLS_CACHE_UPDATE();
+#endif
 	memset(console_globals, 0, sizeof(zend_console_globals));
 }
 
 PHP_MINIT_FUNCTION(console)
 {
-	ZEND_INIT_MODULE_GLOBALS(console, php_console_globals_ctor, NULL);
 	php_console_register_enums();
 	php_console_register_interface();
 	php_console_register_capabilities_class();
@@ -44,6 +52,9 @@ PHP_MSHUTDOWN_FUNCTION(console)
 
 PHP_RINIT_FUNCTION(console)
 {
+#if defined(ZTS) && defined(COMPILE_DL_CONSOLE)
+	ZEND_TSRMLS_CACHE_UPDATE();
+#endif
 	php_console_rinit();
 	return SUCCESS;
 }
@@ -84,10 +95,14 @@ zend_module_entry console_module_entry = {
 	PHP_MINIT(console),
 	PHP_MSHUTDOWN(console),
 	PHP_RINIT(console),
-	NULL, /* RSHUTDOWN */
+	PHP_RSHUTDOWN(console),
 	PHP_MINFO(console),
 	PHP_CONSOLE_VERSION,
-	STANDARD_MODULE_PROPERTIES
+	PHP_MODULE_GLOBALS(console),
+	PHP_GINIT(console),
+	NULL, /* GSHUTDOWN */
+	NULL, /* post-deactivate */
+	STANDARD_MODULE_PROPERTIES_EX
 };
 
 #ifdef COMPILE_DL_CONSOLE

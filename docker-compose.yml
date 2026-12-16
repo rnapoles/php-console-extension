@@ -29,14 +29,32 @@ services:
       args:
         PHP_VERSION: "8.4"
 
-  php83-shell:
+  php85:
     <<: *php-base
-    image: console-ext:php8.3
+    image: console-ext:php8.5
     build:
       context: .
       dockerfile: docker/Dockerfile
       args:
-        PHP_VERSION: "8.3"
+        PHP_VERSION: "8.5"
+
+  php86:
+    <<: *php-base
+    image: console-ext:php8.6
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.6"
+
+  php83-shell:
+    <<: *php-base
+    image: console-ext:php8.6
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.6"
     command: ["bash"]
     stdin_open: true
     tty: true
