@@ -1,0 +1,26 @@
+{
+    "name": "rnapoles/php-console",
+    "description": "Cross-platform terminal API for PHP: colors, cursor control, raw keyboard input and capability detection (Linux, Windows, macOS, FreeBSD).",
+    "type": "php-ext",
+    "keywords": ["console", "terminal", "tty", "ansi", "cursor", "keyboard", "extension"],
+    "require": {
+        "php": ">=8.2"
+    },
+    "authors": [
+        {
+            "name": "Reinier Nápoles Martínez",
+            "email": "rnapoles86@gmail.com",
+            "role": "Developer"
+        }
+    ],
+    "license": "LGPL-3.0-or-later",
+    "php-ext": {
+        "extension-name": "console",
+        "priority": 80,
+        "support-zts": true,
+        "support-nts": true,
+        "build-path": "extension",
+        "os-families": ["linux", "darwin", "bsd", "windows"],
+        "configure-options": []
+    }
+}

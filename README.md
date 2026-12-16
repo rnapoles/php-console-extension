@@ -47,7 +47,15 @@ A GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml
 
 ## Installation
 
-### Linux / macOS / FreeBSD
+### With PIE (recommended)
+
+```sh
+pie install rnapoles/php-console
+```
+
+See [docs/pie-installer.md](docs/pie-installer.md) for details, including Windows and PECL.
+
+### Linux / macOS / FreeBSD (manual build)
 
 ```sh
 cd extension
@@ -185,7 +193,12 @@ The extension is already installed and enabled inside the image, and the test su
 │       └── windows/           Win32 Console API, no POSIX code
 ├── tests/                     PHPT tests (no TTY needed)
 ├── samples/                   interactive demos
-├── docs/win32-howto.md        Windows build guide
+├── docs/
+│   ├── win32-howto.md         Windows build guide
+│   └── pie-installer.md       PIE and PECL install guide
+├── composer.json              PIE package definition
+├── package.xml                PECL package definition
+├── scripts/build-pecl.sh      builds the PECL tarball
 ├── docker/Dockerfile
 └── docker-compose.yml         PHP 8.2 / 8.3 / 8.4 test matrix + shell
 ```

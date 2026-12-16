@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package packagerversion="1.10.15" version="2.0"
+ xmlns="http://pear.php.net/dtd/package-2.0"
+ xmlns:tasks="http://pear.php.net/dtd/tasks-1.0"
+ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+ xsi:schemaLocation="http://pear.php.net/dtd/tasks-1.0 http://pear.php.net/dtd/tasks-1.0.xsd http://pear.php.net/dtd/package-2.0 http://pear.php.net/dtd/package-2.0.xsd">
+ <name>console</name>
+ <channel>pecl.php.net</channel>
+ <summary>Cross-platform terminal API for PHP</summary>
+ <description>
+  Native terminal API for PHP: colors and text attributes, cursor and screen
+  control, raw keyboard input, capability detection and terminal metadata,
+  with backends for Linux, Windows, macOS and FreeBSD.
+ </description>
+ <lead>
+  <name>Reinier Nápoles Martínez</name>
+  <user>rnapoles</user>
+  <email>rnapoles86@gmail.com</email>
+  <active>yes</active>
+ </lead>
+ <date>2026-12-16</date>
+ <time>12:00:00</time>
+ <version>
+  <release>0.1.0</release>
+  <api>0.1.0</api>
+ </version>
+ <stability>
+  <release>alpha</release>
+  <api>alpha</api>
+ </stability>
+ <license>LGPL-3.0-or-later</license>
+ <notes>
+  First packaged release. Tested on Linux and Windows; macOS and FreeBSD backends are untested.
+ </notes>
+ <contents>
+  <dir name="/">
+   <file name="config.m4" role="src" />
+   <file name="config.w32" role="src" />
+   <file name="console.c" role="src" />
+   <file name="console.stub.php" role="doc" />
+   <file name="php_console.h" role="src" />
+   <file name="php_console_arginfo.h" role="src" />
+   <file name="php_console_backend.h" role="src" />
+   <file name="php_console_capabilities.c" role="src" />
+   <file name="php_console_capabilities.h" role="src" />
+   <file name="php_console_enums.c" role="src" />
+   <file name="php_console_enums.h" role="src" />
+   <file name="php_console_interface.c" role="src" />
+   <file name="php_console_interface.h" role="src" />
+   <file name="php_console_object.c" role="src" />
+   <file name="php_console_object.h" role="src" />
+   <file name="platform/freebsd/console_freebsd.c" role="src" />
+   <file name="platform/freebsd/console_freebsd.h" role="src" />
+   <file name="platform/linux/console_linux.c" role="src" />
+   <file name="platform/linux/console_linux.h" role="src" />
+   <file name="platform/macos/console_macos.c" role="src" />
+   <file name="platform/macos/console_macos.h" role="src" />
+   <file name="platform/posix_common/posix_common.c" role="src" />
+   <file name="platform/posix_common/posix_common.h" role="src" />
+   <file name="platform/windows/console_windows.c" role="src" />
+   <file name="platform/windows/console_windows.h" role="src" />
+   <file name="tests/001-color-enum.phpt" role="test" />
+   <file name="tests/002-capabilities.phpt" role="test" />
+   <file name="tests/003-console-basic.phpt" role="test" />
+   <file name="tests/004-key-enum.phpt" role="test" />
+   <file name="tests/005-write-output.phpt" role="test" />
+   <file name="tests/manual/01_static_class_instantiation.php" role="test" />
+   <file name="tests/manual/02_static_methods_execution.php" role="test" />
+   <file name="tests/manual/03_runner.php" role="test" />
+   <file name="samples/KeyCombination.php" role="doc" />
+   <file name="samples/console_shortcut_app.php" role="doc" />
+   <file name="samples/interactive_demo.php" role="doc" />
+   <file name="samples/key_combination_sample.php" role="doc" />
+   <file name="samples/manual_test.php" role="doc" />
+   <file name="samples/test_key_combination.php" role="doc" />
+   <file name="README.md" role="doc" />
+  </dir>
+ </contents>
+ <dependencies>
+  <required>
+   <php>
+    <min>8.2.0</min>
+   </php>
+   <pearinstaller>
+    <min>1.4.8</min>
+   </pearinstaller>
+  </required>
+ </dependencies>
+ <providesextension>console</providesextension>
+ <extsrcrelease />
+ <changelog>
+  <release>
+   <version>
+    <release>0.1.0</release>
+    <api>0.1.0</api>
+   </version>
+   <stability>
+    <release>alpha</release>
+    <api>alpha</api>
+   </stability>
+   <date>2026-12-16</date>
+   <license>PHP-3.01</license>
+   <notes>
+    First packaged release.
+   </notes>
+  </release>
+ </changelog>
+</package>
