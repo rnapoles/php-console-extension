@@ -1,0 +1,21 @@
+ARG PHP_VERSION=8.3
+FROM php:${PHP_VERSION}-cli
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends $PHPIZE_DEPS bash less \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /usr/src/console
+
+COPY extension/ ./
+COPY tests/ ./tests/
+
+RUN phpize \
+    && ./configure --enable-console \
+    && make -j"$(nproc)"
+
+ENV NO_INTERACTION=1 \
+    REPORT_EXIT_STATUS=1 \
+    TERM=xterm-256color
+
+CMD ["make", "test", "TESTS=tests/"]

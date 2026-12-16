@@ -1,0 +1,7 @@
+.git
+samples
+**/.libs
+**/*.o
+**/*.lo
+**/*.la
+**/*.slo

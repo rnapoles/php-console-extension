@@ -1,0 +1,47 @@
+x-php-base: &php-base
+  working_dir: /usr/src/console
+  volumes:
+    - ./tests:/usr/src/console/tests:ro
+
+services:
+  php82:
+    <<: *php-base
+    image: console-ext:php8.2
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.2"
+
+  php83:
+    <<: *php-base
+    image: console-ext:php8.3
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.3"
+
+  php84:
+    <<: *php-base
+    image: console-ext:php8.4
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.4"
+
+  php83-shell:
+    <<: *php-base
+    image: console-ext:php8.3
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        PHP_VERSION: "8.3"
+    command: ["bash"]
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./tests:/usr/src/console/tests:ro
+      - ./samples:/usr/src/console/samples:ro
