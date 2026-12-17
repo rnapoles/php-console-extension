@@ -107,9 +107,18 @@ jobs:
           find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/**
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+      # The GitHub CLI is used instead of a third-party upload action: it uploads
+      # assets one by one and --clobber makes re-runs safe (no "Not Found" errors
+      # when an asset with the same name already exists).
+      - name: Create GitHub release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes --verify-tag
+          fi
+          find dist -type f | sort | while read -r f; do
+            echo "Uploading $f"
+            gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
+          done
