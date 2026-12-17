@@ -101,6 +101,10 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # The Windows builder also uploads its build logs; they are not release assets.
+      - name: Remove build logs
+        run: rm -rf dist/logs
+
       - name: Checksums
         working-directory: dist
         run: |
