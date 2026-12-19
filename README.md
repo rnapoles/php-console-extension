@@ -228,6 +228,10 @@ The extension is already installed and enabled inside the image, and the test su
 
 Linux, macOS and FreeBSD are all POSIX terminals driven by `termios(3)` and ANSI/VT100 escape sequences, so that shared code lives once in `platform/posix_common/` and each OS file only adds its own capability tweaks. Windows shares nothing with them: it talks directly to the Win32 Console API, so it also works on the legacy `conhost.exe`, not only on Windows Terminal.
 
+## Security
+
+The C sources were audited; findings and fixes are documented in [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md). `Console::setTitle()` strips control characters, cursor coordinates are range checked (`0..32767`), and `readLine()` / `readPassword()` decode UTF-8 strictly.
+
 ## Known limitations
 
 - **Windows VT mode**: on Windows 10 (1511 and later) the backend enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` and uses ANSI escape sequences, giving all seven text attributes and `color256` / `trueColor` capability reporting. On older systems, or when `PHP_CONSOLE_NO_VT=1` is set, it falls back to the legacy Console API: 16 colors only, and only `BOLD`, `UNDERLINE` and `REVERSE` attributes (the others are silently ignored).

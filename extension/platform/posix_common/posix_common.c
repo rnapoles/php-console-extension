@@ -25,6 +25,8 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <errno.h>
+#include <poll.h>
+#include <limits.h>
 
 posix_backend_data *posix_common_data(console_object *obj)
 {
@@ -35,16 +37,54 @@ void posix_common_write(const char *data, size_t len)
 {
 	ssize_t written;
 	size_t total = 0;
+	int stalls = 0;
 	while (total < len) {
 		written = write(STDOUT_FILENO, data + total, len - total);
-		if (written <= 0) {
+		if (written < 0) {
 			if (errno == EINTR) {
+				continue;
+			}
+			if ((errno == EAGAIN || errno == EWOULDBLOCK) && stalls++ < 50) {
+				/* Non-blocking stdout: wait (bounded) instead of dropping the
+				 * tail of an escape sequence, which would corrupt the terminal. */
+				struct pollfd pfd;
+				pfd.fd = STDOUT_FILENO;
+				pfd.events = POLLOUT;
+				pfd.revents = 0;
+				(void) poll(&pfd, 1, 100);
 				continue;
 			}
 			break;
 		}
+		if (written == 0) {
+			break;
+		}
 		total += (size_t) written;
 	}
+}
+
+bool posix_common_getenv(const char *name, char *buf, size_t size)
+{
+	const char *value;
+	bool found;
+
+	if (size == 0) {
+		return false;
+	}
+	buf[0] = '\0';
+
+#if defined(ZTS) && PHP_VERSION_ID >= 80100
+	tsrm_env_lock();
+#endif
+	value = getenv(name);
+	found = value != NULL;
+	if (found) {
+		snprintf(buf, size, "%s", value);
+	}
+#if defined(ZTS) && PHP_VERSION_ID >= 80100
+	tsrm_env_unlock();
+#endif
+	return found;
 }
 
 void posix_common_writef(const char *fmt, ...)
@@ -73,6 +113,7 @@ bool posix_common_init(console_object *obj)
 	data->raw_mode_active = false;
 	data->echo_active = true;
 	data->canonical_active = true;
+	data->pushback = -1;
 	obj->backend_data = data;
 	return true;
 }
@@ -85,7 +126,9 @@ void posix_common_shutdown(console_object *obj)
 	}
 	/* Best-effort: always leave the user's terminal in a sane state,
 	 * even if the script forgot to call disableRawMode()/showCursor(). */
-	if (data->raw_mode_active && data->termios_saved) {
+	if (data->termios_saved
+		&& (data->raw_mode_active || !data->echo_active || !data->canonical_active)) {
+		/* Also covers disableEcho() / setCanonicalMode(false), not only raw mode. */
 		tcsetattr(STDIN_FILENO, TCSANOW, &data->orig_termios);
 	}
 	/* Only touch the terminal when the script left it modified, and never
@@ -109,16 +152,35 @@ void posix_common_clear_to_bol(console_object *obj)       { (void) obj; posix_co
 void posix_common_clear_to_eos(console_object *obj)       { (void) obj; posix_common_write("\x1b[0J", 4); }
 void posix_common_clear_to_bos(console_object *obj)       { (void) obj; posix_common_write("\x1b[1J", 4); }
 
+/* Parses a COLUMNS/LINES style variable; only 1..32767 is accepted. */
+static bool posix_env_dimension(const char *name, int *out)
+{
+	char buf[16];
+	char *end;
+	long v;
+
+	if (!posix_common_getenv(name, buf, sizeof(buf))) {
+		return false;
+	}
+	v = strtol(buf, &end, 10);
+	if (end == buf || *end != '\0' || v < 1 || v > 32767) {
+		return false;
+	}
+	*out = (int) v;
+	return true;
+}
+
 bool posix_common_get_size(console_object *obj, int *width, int *height)
 {
 	struct winsize ws;
 	(void) obj;
-	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0) {
-		const char *cols = getenv("COLUMNS");
-		const char *lines = getenv("LINES");
-		*width = cols ? atoi(cols) : 80;
-		*height = lines ? atoi(lines) : 24;
-		return cols != NULL && lines != NULL;
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0 || ws.ws_row == 0) {
+		int w = 80, h = 24;
+		bool have_cols = posix_env_dimension("COLUMNS", &w);
+		bool have_lines = posix_env_dimension("LINES", &h);
+		*width = w;
+		*height = h;
+		return have_cols && have_lines;
 	}
 	*width = ws.ws_col;
 	*height = ws.ws_row;
@@ -182,44 +244,58 @@ void posix_common_set_bg_color(console_object *obj, zend_long color) { (void) ob
 /* Input handling                                                      */
 /* ------------------------------------------------------------------ */
 
-/* Given an already-read first byte, reads the rest of a UTF-8 sequence
- * and returns the Unicode codepoint. */
-static zend_long posix_utf8_finish(unsigned char c)
+/* Given an already-read first byte, reads the rest of a UTF-8 sequence and
+ * returns the Unicode codepoint. Strict decoder: overlong forms, surrogates,
+ * values above U+10FFFF, stray continuation bytes and truncated sequences all
+ * yield U+FFFD. A byte that interrupts a sequence is pushed back, not lost. */
+static zend_long posix_utf8_finish(console_object *obj, unsigned char c)
 {
-	ssize_t n;
+	posix_backend_data *data = posix_common_data(obj);
+	int extra;
+	zend_long cp, min;
 
 	if (c < 0x80) {
 		return c;
 	}
+	if (c >= 0xC2 && c <= 0xDF)      { extra = 1; cp = c & 0x1F; min = 0x80; }
+	else if ((c & 0xF0) == 0xE0)     { extra = 2; cp = c & 0x0F; min = 0x800; }
+	else if (c >= 0xF0 && c <= 0xF4) { extra = 3; cp = c & 0x07; min = 0x10000; }
+	else { return 0xFFFD; }
 
-	/* Decode a UTF-8 multi-byte sequence into a single codepoint. */
-	{
-		int extra = 0;
-		zend_long cp = 0;
-		if ((c & 0xE0) == 0xC0) { extra = 1; cp = c & 0x1F; }
-		else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; }
-		else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; }
-		else { return c; /* invalid lead byte, return as-is */ }
-
-		while (extra-- > 0) {
-			unsigned char cc;
-			do {
-				n = read(STDIN_FILENO, &cc, 1);
-			} while (n < 0 && errno == EINTR);
-			if (n <= 0 || (cc & 0xC0) != 0x80) {
-				return cp;
-			}
-			cp = (cp << 6) | (cc & 0x3F);
+	while (extra-- > 0) {
+		unsigned char cc;
+		ssize_t n;
+		do {
+			n = read(STDIN_FILENO, &cc, 1);
+		} while (n < 0 && errno == EINTR);
+		if (n <= 0) {
+			return 0xFFFD;
 		}
-		return cp;
+		if ((cc & 0xC0) != 0x80) {
+			if (data) {
+				data->pushback = cc;
+			}
+			return 0xFFFD;
+		}
+		cp = (cp << 6) | (cc & 0x3F);
 	}
+	if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+		return 0xFFFD;
+	}
+	return cp;
 }
 
 zend_long posix_common_read_char(console_object *obj)
 {
+	posix_backend_data *data = posix_common_data(obj);
 	unsigned char c;
 	ssize_t n;
-	(void) obj;
+
+	if (data && data->pushback >= 0) {
+		c = (unsigned char) data->pushback;
+		data->pushback = -1;
+		return posix_utf8_finish(obj, c);
+	}
 
 	do {
 		n = read(STDIN_FILENO, &c, 1);
@@ -229,7 +305,7 @@ zend_long posix_common_read_char(console_object *obj)
 		return -1;
 	}
 
-	return posix_utf8_finish(c);
+	return posix_utf8_finish(obj, c);
 }
 
 static bool posix_wait_readable(int fd, int timeout_ms)
@@ -324,7 +400,7 @@ bool posix_common_read_event(console_object *obj, console_key_event_t *ev)
 				ev->codepoint = b;
 				ev->shift = (b >= 'A' && b <= 'Z');
 			} else {
-				ev->codepoint = posix_utf8_finish(b);
+				ev->codepoint = posix_utf8_finish(obj, b);
 			}
 			return true;
 		}
@@ -400,7 +476,10 @@ zend_long posix_common_read_key(console_object *obj)
 
 bool posix_common_key_available(console_object *obj)
 {
-	(void) obj;
+	posix_backend_data *data = posix_common_data(obj);
+	if (data && data->pushback >= 0) {
+		return true;
+	}
 	return posix_wait_readable(STDIN_FILENO, 0);
 }
 
@@ -530,7 +609,7 @@ bool posix_common_get_cursor_position(console_object *obj, int *x, int *y)
 	}
 	buf[i] = '\0';
 
-	if (sscanf(buf, "\x1b[%d;%dR", &row, &col) == 2) {
+	if (sscanf(buf, "\x1b[%d;%dR", &row, &col) == 2 && row >= 1 && col >= 1) {
 		*x = col - 1;
 		*y = row - 1;
 		return true;
@@ -569,10 +648,11 @@ void posix_common_hide_cursor(console_object *obj) { (void) obj; posix_common_wr
 
 void posix_common_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
-	const char *term = getenv("TERM");
-	const char *colorterm = getenv("COLORTERM");
-	const char *lang = getenv("LANG");
-	const char *ci = getenv("CI");
+	char term_buf[64], colorterm_buf[64], lang_buf[64], ci_buf[16];
+	const char *term = posix_common_getenv("TERM", term_buf, sizeof(term_buf)) ? term_buf : NULL;
+	const char *colorterm = posix_common_getenv("COLORTERM", colorterm_buf, sizeof(colorterm_buf)) ? colorterm_buf : NULL;
+	const char *lang = posix_common_getenv("LANG", lang_buf, sizeof(lang_buf)) ? lang_buf : NULL;
+	const char *ci = posix_common_getenv("CI", ci_buf, sizeof(ci_buf)) ? ci_buf : NULL;
 	bool is_tty = isatty(STDOUT_FILENO);
 	(void) obj;
 

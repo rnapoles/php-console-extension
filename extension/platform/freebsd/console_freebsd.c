@@ -21,7 +21,8 @@
 
 static void freebsd_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
-	const char *term = getenv("TERM");
+	char term_buf[64];
+	const char *term = posix_common_getenv("TERM", term_buf, sizeof(term_buf)) ? term_buf : NULL;
 
 	posix_common_get_capabilities(obj, caps);
 

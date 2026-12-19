@@ -79,6 +79,9 @@ void php_console_register_key_event_class(void)
 	INIT_CLASS_ENTRY(ce, "KeyEvent", console_key_event_methods);
 	console_ce_KeyEvent = zend_register_internal_class(&ce);
 	console_ce_KeyEvent->ce_flags |= ZEND_ACC_FINAL;
+#ifdef ZEND_ACC_NOT_SERIALIZABLE
+	console_ce_KeyEvent->ce_flags |= ZEND_ACC_NOT_SERIALIZABLE;
+#endif
 #ifdef ZEND_ACC_READONLY_CLASS
 	console_ce_KeyEvent->ce_flags |= ZEND_ACC_READONLY_CLASS;
 #endif

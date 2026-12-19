@@ -25,6 +25,7 @@ typedef struct _posix_backend_data {
 	bool raw_mode_active;
 	bool echo_active;
 	bool canonical_active;
+	int  pushback;          /* byte read ahead by the UTF-8 decoder, or -1 */
 } posix_backend_data;
 
 bool posix_common_init(console_object *obj);
@@ -74,6 +75,8 @@ void posix_common_beep(console_object *obj);
 /* Helpers shared with OS-specific overrides. */
 void posix_common_write(const char *data, size_t len);
 void posix_common_writef(const char *fmt, ...);
+/* Copies an environment variable (under the TSRM env lock in ZTS builds). */
+bool posix_common_getenv(const char *name, char *buf, size_t size);
 posix_backend_data *posix_common_data(console_object *obj);
 
 #endif /* PHP_CONSOLE_POSIX_COMMON_H */

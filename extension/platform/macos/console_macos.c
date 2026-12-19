@@ -20,7 +20,8 @@
 
 static void macos_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
-	const char *term_program = getenv("TERM_PROGRAM");
+	char tp_buf[64];
+	const char *term_program = posix_common_getenv("TERM_PROGRAM", tp_buf, sizeof(tp_buf)) ? tp_buf : NULL;
 
 	posix_common_get_capabilities(obj, caps);
 

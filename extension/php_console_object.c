@@ -25,6 +25,18 @@
 
 zend_class_entry *console_ce_Console;
 
+/* Largest coordinate / repeat count accepted from userland. Matches the
+ * Windows COORD (SHORT) limit and keeps every int computation in the
+ * backends free of overflow. */
+#define CONSOLE_MAX_COORD 32767
+
+/* Longest window title passed to a backend (bytes, after sanitizing). */
+#define CONSOLE_TITLE_MAX 4096
+
+/* Used when no backend exists or its init() failed: every method then goes
+ * through CONSOLE_REQUIRE() and throws instead of dereferencing NULL. */
+static const console_backend_t console_null_backend = { .name = "none" };
+
 #define CONSOLE_THIS() php_console_get_instance()
 
 #define CONSOLE_REQUIRE(fnptr, label) \
@@ -45,6 +57,9 @@ console_object *php_console_get_instance(void)
 	console_object *obj = &CONSOLE_G(state);
 	if (!CONSOLE_G(initialized)) {
 		obj->backend = php_console_get_backend();
+		if (!obj->backend) {
+			obj->backend = &console_null_backend;
+		}
 		obj->backend_data = NULL;
 		obj->raw_mode = false;
 		obj->echo_enabled = true;
@@ -56,6 +71,8 @@ console_object *php_console_get_instance(void)
 		if (obj->backend && obj->backend->init) {
 			if (!obj->backend->init(obj)) {
 				php_error_docref(NULL, E_WARNING, "console: backend '%s' failed to initialize", obj->backend->name);
+				obj->backend = &console_null_backend;
+				obj->backend_data = NULL;
 			}
 		}
 		CONSOLE_G(initialized) = true;
@@ -329,15 +346,28 @@ static zend_string *console_read_line_impl(console_object *obj, bool is_password
 	smart_str buf = {0};
 	zend_long c;
 	bool got_any = false;
+	bool restore_echo = false;
 
-	if (is_password && obj->backend->disable_echo) {
-		obj->backend->disable_echo(obj);
+	if (is_password) {
+		if (obj->backend->disable_echo && obj->backend->disable_echo(obj)) {
+			/* Only turn echo back on if it was on before, and never while
+			 * raw mode is active (raw mode keeps echo off by itself). */
+			restore_echo = obj->echo_enabled && !obj->raw_mode;
+		} else if (obj->backend->is_interactive && obj->backend->is_interactive(obj)) {
+			/* Fail closed: never read a password that would be displayed. */
+			zend_throw_exception(zend_ce_exception,
+				"Unable to disable terminal echo; refusing to read a password", 0);
+			return NULL;
+		}
 	}
 
 	while (obj->backend->read_char && (c = obj->backend->read_char(obj)) >= 0) {
 		got_any = true;
 		if (c == '\n' || c == '\r') {
 			break;
+		}
+		if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) {
+			c = 0xFFFD; /* never emit invalid UTF-8 */
 		}
 		if (c < 0x80) {
 			smart_str_appendc(&buf, (char) c);
@@ -362,7 +392,7 @@ static zend_string *console_read_line_impl(console_object *obj, bool is_password
 		}
 	}
 
-	if (is_password && obj->backend->enable_echo) {
+	if (restore_echo && obj->backend->enable_echo) {
 		obj->backend->enable_echo(obj);
 	}
 
@@ -385,6 +415,9 @@ static PHP_METHOD(Console, readLine)
 
 	line = console_read_line_impl(obj, false);
 	if (!line) {
+		if (EG(exception)) {
+			RETURN_THROWS();
+		}
 		RETURN_NULL();
 	}
 	RETURN_STR(line);
@@ -400,6 +433,9 @@ static PHP_METHOD(Console, readPassword)
 
 	line = console_read_line_impl(obj, true);
 	if (!line) {
+		if (EG(exception)) {
+			RETURN_THROWS();
+		}
 		RETURN_NULL();
 	}
 	RETURN_STR(line);
@@ -497,6 +533,15 @@ static PHP_METHOD(Console, setCursorPosition)
 		Z_PARAM_LONG(y)
 	ZEND_PARSE_PARAMETERS_END();
 
+	if (x < 0 || x > CONSOLE_MAX_COORD) {
+		zend_argument_value_error(1, "must be between 0 and %d", CONSOLE_MAX_COORD);
+		RETURN_THROWS();
+	}
+	if (y < 0 || y > CONSOLE_MAX_COORD) {
+		zend_argument_value_error(2, "must be between 0 and %d", CONSOLE_MAX_COORD);
+		RETURN_THROWS();
+	}
+
 	CONSOLE_REQUIRE(obj->backend->set_cursor_position, "setCursorPosition()");
 	obj->backend->set_cursor_position(obj, (int) x, (int) y);
 }
@@ -510,6 +555,11 @@ static void console_move_cursor(INTERNAL_FUNCTION_PARAMETERS, console_move_direc
 		Z_PARAM_OPTIONAL
 		Z_PARAM_LONG(count)
 	ZEND_PARSE_PARAMETERS_END();
+
+	if (count < 0 || count > CONSOLE_MAX_COORD) {
+		zend_argument_value_error(1, "must be between 0 and %d", CONSOLE_MAX_COORD);
+		RETURN_THROWS();
+	}
 
 	CONSOLE_REQUIRE(obj->backend->move_cursor, label);
 	obj->backend->move_cursor(obj, dir, (int) count);
@@ -642,6 +692,45 @@ static PHP_METHOD(Console, flush)
 /* Terminal metadata                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Window titles are written inside an OSC escape sequence on POSIX terminals.
+ * Control characters (ESC, BEL, ...) would terminate that sequence early and
+ * let the caller inject arbitrary terminal commands, and a NUL would silently
+ * truncate the title. Strip C0 controls, DEL and UTF-8 encoded C1 controls,
+ * and cap the length without splitting a multibyte character. */
+static zend_string *console_sanitize_title(const zend_string *in)
+{
+	const unsigned char *src = (const unsigned char *) ZSTR_VAL(in);
+	size_t len = ZSTR_LEN(in);
+	size_t cap = len < CONSOLE_TITLE_MAX ? len : CONSOLE_TITLE_MAX;
+	zend_string *out = zend_string_alloc(cap, 0);
+	char *dst = ZSTR_VAL(out);
+	size_t i, o = 0;
+
+	for (i = 0; i < len && o < cap; i++) {
+		unsigned char c = src[i];
+		if (c < 0x20 || c == 0x7F) {
+			continue;
+		}
+		if (c == 0xC2 && i + 1 < len && src[i + 1] >= 0x80 && src[i + 1] <= 0x9F) {
+			i++;
+			continue;
+		}
+		dst[o++] = (char) c;
+	}
+	if (i < len) {
+		/* Truncated: drop an incomplete trailing multibyte sequence. */
+		while (o > 0 && ((unsigned char) dst[o - 1] & 0xC0) == 0x80) {
+			o--;
+		}
+		if (o > 0 && ((unsigned char) dst[o - 1] & 0xC0) == 0xC0) {
+			o--;
+		}
+	}
+	dst[o] = '\0';
+	ZSTR_LEN(out) = o;
+	return out;
+}
+
 static PHP_METHOD(Console, setTitle)
 {
 	console_object *obj = CONSOLE_THIS();
@@ -652,7 +741,11 @@ static PHP_METHOD(Console, setTitle)
 	ZEND_PARSE_PARAMETERS_END();
 
 	CONSOLE_REQUIRE(obj->backend->set_title, "setTitle()");
-	obj->backend->set_title(obj, ZSTR_VAL(title));
+	{
+		zend_string *clean = console_sanitize_title(title);
+		obj->backend->set_title(obj, ZSTR_VAL(clean));
+		zend_string_release(clean);
+	}
 }
 
 static PHP_METHOD(Console, getTitle)

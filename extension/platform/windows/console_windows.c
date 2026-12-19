@@ -30,6 +30,7 @@
 #if defined(PHP_WIN32)
 
 #include "console_windows.h"
+#include <limits.h>
 #include "php_console_object.h"
 #include "php_console_enums.h"
 
@@ -56,6 +57,7 @@ typedef struct _win_backend_data {
 	COORD saved_cursor;
 	bool  cursor_saved;
 
+	bool  in_mode_valid;   /* GetConsoleMode(h_in) succeeded, orig_in_mode is real */
 	bool  vt_enabled;      /* true when ANSI/VT output processing is active */
 	bool  vt_alt;          /* VT alternate screen (1049) currently active */
 	bool  vt_bold;         /* SGR 1 active (needed because SGR 22 clears bold and dim) */
@@ -127,7 +129,11 @@ static zend_string *wide_to_utf8(const wchar_t *w)
 	zend_string *s;
 	if (len <= 0) return NULL;
 	s = zend_string_alloc((size_t) len - 1, 0);
-	WideCharToMultiByte(CP_UTF8, 0, w, -1, ZSTR_VAL(s), len, NULL, NULL);
+	if (WideCharToMultiByte(CP_UTF8, 0, w, -1, ZSTR_VAL(s), len, NULL, NULL) <= 0) {
+		/* Never hand uninitialized heap memory back to PHP. */
+		zend_string_efree(s);
+		return NULL;
+	}
 	ZSTR_VAL(s)[ZSTR_LEN(s)] = '\0';
 	return s;
 }
@@ -141,13 +147,17 @@ static bool win_init(console_object *obj)
 	win_backend_data *d = calloc(1, sizeof(win_backend_data));
 	CONSOLE_SCREEN_BUFFER_INFO info;
 
+	if (!d) {
+		return false;
+	}
+
 	d->h_in = GetStdHandle(STD_INPUT_HANDLE);
 	d->h_out_primary = GetStdHandle(STD_OUTPUT_HANDLE);
 	d->h_out = d->h_out_primary;
 	d->h_out_alt = NULL;
 
 	if (d->h_in != INVALID_HANDLE_VALUE) {
-		GetConsoleMode(d->h_in, &d->orig_in_mode);
+		d->in_mode_valid = GetConsoleMode(d->h_in, &d->orig_in_mode) != 0;
 	}
 	if (d->h_out != INVALID_HANDLE_VALUE) {
 		GetConsoleMode(d->h_out, &d->orig_out_mode);
@@ -180,7 +190,7 @@ static void win_shutdown(console_object *obj)
 		SetConsoleActiveScreenBuffer(d->h_out_primary);
 		CloseHandle(d->h_out_alt);
 	}
-	if (d->h_in != INVALID_HANDLE_VALUE) {
+	if (d->in_mode_valid) {
 		SetConsoleMode(d->h_in, d->orig_in_mode);
 	}
 	SetConsoleTextAttribute(d->h_out_primary, d->default_attrs);
@@ -540,12 +550,29 @@ static zend_long win_read_char(console_object *obj)
 {
 	KEY_EVENT_RECORD ev;
 	for (;;) {
+		WCHAR ch;
 		if (!win_next_key_event(obj, &ev)) return -1;
-		if (ev.uChar.UnicodeChar != 0) {
-			return (zend_long) ev.uChar.UnicodeChar;
+		ch = ev.uChar.UnicodeChar;
+		if (ch == 0) {
+			/* Pure navigation/function key with no character -- keep
+			 * waiting, since read() promises a character. */
+			continue;
 		}
-		/* Pure navigation/function key with no character -- keep
-		 * waiting, since read() promises a character. */
+		if (ch >= 0xD800 && ch <= 0xDBFF) {
+			/* High surrogate: combine with the low half (next event) so
+			 * non-BMP characters come out as one valid codepoint. */
+			KEY_EVENT_RECORD lo;
+			if (win_next_key_event(obj, &lo)
+				&& lo.uChar.UnicodeChar >= 0xDC00 && lo.uChar.UnicodeChar <= 0xDFFF) {
+				return 0x10000 + (((zend_long) ch - 0xD800) << 10)
+					+ ((zend_long) lo.uChar.UnicodeChar - 0xDC00);
+			}
+			return 0xFFFD;
+		}
+		if (ch >= 0xDC00 && ch <= 0xDFFF) {
+			return 0xFFFD; /* lone low surrogate */
+		}
+		return (zend_long) ch;
 	}
 }
 
@@ -694,7 +721,7 @@ static bool win_enable_raw_mode(console_object *obj)
 static bool win_disable_raw_mode(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
-	return SetConsoleMode(d->h_in, d->orig_in_mode) != 0;
+	return d->in_mode_valid && SetConsoleMode(d->h_in, d->orig_in_mode) != 0;
 }
 
 static bool win_enable_echo(console_object *obj)
@@ -746,6 +773,10 @@ static void win_set_cursor_position(console_object *obj, int x, int y)
 {
 	win_backend_data *d = wdata(obj);
 	COORD c;
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x > SHRT_MAX) x = SHRT_MAX;
+	if (y > SHRT_MAX) y = SHRT_MAX;
 	c.X = (SHORT) x;
 	c.Y = (SHORT) y;
 	SetConsoleCursorPosition(d->h_out, c);
@@ -755,19 +786,30 @@ static void win_move_cursor(console_object *obj, console_move_direction dir, int
 {
 	win_backend_data *d = wdata(obj);
 	CONSOLE_SCREEN_BUFFER_INFO info;
-	COORD c;
+	int x, y, max_x, max_y;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	if (count <= 0) count = 1;
-	c = info.dwCursorPosition;
+	/* int arithmetic, clamped to the buffer: a SHORT cast would wrap. */
+	x = info.dwCursorPosition.X;
+	y = info.dwCursorPosition.Y;
+	max_x = info.dwSize.X > 0 ? info.dwSize.X - 1 : 0;
+	max_y = info.dwSize.Y > 0 ? info.dwSize.Y - 1 : 0;
 	switch (dir) {
-		case CONSOLE_MOVE_UP: c.Y = (SHORT) (c.Y - count); break;
-		case CONSOLE_MOVE_DOWN: c.Y = (SHORT) (c.Y + count); break;
-		case CONSOLE_MOVE_LEFT: c.X = (SHORT) (c.X - count); break;
-		case CONSOLE_MOVE_RIGHT: c.X = (SHORT) (c.X + count); break;
+		case CONSOLE_MOVE_UP: y -= count; break;
+		case CONSOLE_MOVE_DOWN: y += count; break;
+		case CONSOLE_MOVE_LEFT: x -= count; break;
+		case CONSOLE_MOVE_RIGHT: x += count; break;
 	}
-	if (c.X < 0) c.X = 0;
-	if (c.Y < 0) c.Y = 0;
-	SetConsoleCursorPosition(d->h_out, c);
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x > max_x) x = max_x;
+	if (y > max_y) y = max_y;
+	{
+		COORD c;
+		c.X = (SHORT) x;
+		c.Y = (SHORT) y;
+		SetConsoleCursorPosition(d->h_out, c);
+	}
 }
 
 static void win_show_cursor(console_object *obj)
@@ -837,8 +879,12 @@ static zend_string *win_get_title(console_object *obj)
 	wchar_t buf[1024];
 	DWORD n;
 	(void) obj;
-	n = GetConsoleTitleW(buf, sizeof(buf) / sizeof(buf[0]));
+	memset(buf, 0, sizeof(buf));
+	n = GetConsoleTitleW(buf, (DWORD) (sizeof(buf) / sizeof(buf[0]) - 1));
 	if (n == 0) return NULL;
+	/* The buffer is zero-filled and one element shorter than passed to the
+	 * API, so it is always NUL-terminated even if the title was truncated. */
+	buf[sizeof(buf) / sizeof(buf[0]) - 1] = L'\0';
 	return wide_to_utf8(buf);
 }
 
