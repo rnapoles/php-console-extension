@@ -92,8 +92,13 @@ void php_console_register_capabilities_class(void)
 
 zend_object *php_console_capabilities_create(const php_console_caps_t *caps)
 {
+	static const php_console_caps_t none = {0};
 	zend_object *obj = zend_objects_new(console_ce_ConsoleCapabilities);
 	object_properties_init(obj, console_ce_ConsoleCapabilities);
+
+	if (caps == NULL) {
+		caps = &none;
+	}
 
 	zend_update_property_bool(console_ce_ConsoleCapabilities, obj, "color", sizeof("color") - 1, caps->color);
 	zend_update_property_bool(console_ce_ConsoleCapabilities, obj, "color256", sizeof("color256") - 1, caps->color256);

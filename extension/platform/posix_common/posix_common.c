@@ -12,6 +12,7 @@
 #include "posix_common.h"
 #include "php_console_object.h"
 #include "php_console_enums.h"
+#include "php_console_util.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -33,11 +34,18 @@ posix_backend_data *posix_common_data(console_object *obj)
 	return (posix_backend_data *) obj->backend_data;
 }
 
-void posix_common_write(const char *data, size_t len)
+bool posix_common_write(const char *data, size_t len)
 {
 	ssize_t written;
 	size_t total = 0;
 	int stalls = 0;
+
+	if (len == 0) {
+		return true;
+	}
+	if (data == NULL) {
+		return false;
+	}
 	while (total < len) {
 		written = write(STDOUT_FILENO, data + total, len - total);
 		if (written < 0) {
@@ -61,6 +69,7 @@ void posix_common_write(const char *data, size_t len)
 		}
 		total += (size_t) written;
 	}
+	return total == len;
 }
 
 bool posix_common_getenv(const char *name, char *buf, size_t size)
@@ -79,7 +88,12 @@ bool posix_common_getenv(const char *name, char *buf, size_t size)
 	value = getenv(name);
 	found = value != NULL;
 	if (found) {
-		snprintf(buf, size, "%s", value);
+		int n = snprintf(buf, size, "%s", value);
+		if (n < 0 || (size_t) n >= size) {
+			/* Value does not fit: treat as unset rather than use a prefix. */
+			buf[0] = '\0';
+			found = false;
+		}
 	}
 #if defined(ZTS) && PHP_VERSION_ID >= 80100
 	tsrm_env_unlock();
@@ -87,19 +101,25 @@ bool posix_common_getenv(const char *name, char *buf, size_t size)
 	return found;
 }
 
-void posix_common_writef(const char *fmt, ...)
+/* `fmt` must be a literal (all callers are). Output that would be truncated is
+ * dropped entirely, never written half-formed, and reported as false. */
+bool posix_common_writef(const char *fmt, ...)
 {
-	char buf[128];
+	char buf[128] = {0};
 	va_list args;
 	int n;
 
+	if (fmt == NULL) {
+		return false;
+	}
 	va_start(args, fmt);
 	n = vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 
-	if (n > 0) {
-		posix_common_write(buf, (size_t) (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1));
+	if (n <= 0 || (size_t) n >= sizeof(buf)) {
+		return false;
 	}
+	return posix_common_write(buf, (size_t) n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -109,6 +129,9 @@ void posix_common_writef(const char *fmt, ...)
 bool posix_common_init(console_object *obj)
 {
 	posix_backend_data *data = pecalloc(1, sizeof(posix_backend_data), 0);
+	if (data == NULL) {
+		return false;
+	}
 	data->termios_saved = false;
 	data->raw_mode_active = false;
 	data->echo_active = true;
@@ -129,13 +152,13 @@ void posix_common_shutdown(console_object *obj)
 	if (data->termios_saved
 		&& (data->raw_mode_active || !data->echo_active || !data->canonical_active)) {
 		/* Also covers disableEcho() / setCanonicalMode(false), not only raw mode. */
-		tcsetattr(STDIN_FILENO, TCSANOW, &data->orig_termios);
+		(void) tcsetattr(STDIN_FILENO, TCSANOW, &data->orig_termios); /* best effort */
 	}
 	/* Only touch the terminal when the script left it modified, and never
 	 * write escape codes into pipes/files (they would end up in the
 	 * script's output, e.g. in PHPT tests or when redirecting to a log). */
 	if (!obj->cursor_visible && isatty(STDOUT_FILENO)) {
-		posix_common_write("\x1b[?25h", 6); /* make the cursor visible again */
+		(void) posix_common_write("\x1b[?25h", 6); /* make the cursor visible again */
 	}
 	pefree(data, 0);
 	obj->backend_data = NULL;
@@ -172,7 +195,7 @@ static bool posix_env_dimension(const char *name, int *out)
 
 bool posix_common_get_size(console_object *obj, int *width, int *height)
 {
-	struct winsize ws;
+	struct winsize ws = {0};
 	(void) obj;
 	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0 || ws.ws_row == 0) {
 		int w = 80, h = 24;
@@ -275,9 +298,11 @@ static zend_long posix_utf8_finish(console_object *obj, unsigned char c)
 			if (data) {
 				data->pushback = cc;
 			}
+			console_secure_wipe(&cc, sizeof(cc));
 			return 0xFFFD;
 		}
 		cp = (cp << 6) | (cc & 0x3F);
+		console_secure_wipe(&cc, sizeof(cc)); /* typed input may be a password */
 	}
 	if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
 		return 0xFFFD;
@@ -291,38 +316,57 @@ zend_long posix_common_read_char(console_object *obj)
 	unsigned char c;
 	ssize_t n;
 
+	zend_long result;
+
 	if (data && data->pushback >= 0) {
 		c = (unsigned char) data->pushback;
 		data->pushback = -1;
-		return posix_utf8_finish(obj, c);
+	} else {
+		do {
+			n = read(STDIN_FILENO, &c, 1);
+		} while (n < 0 && errno == EINTR);
+
+		if (n <= 0) {
+			return -1;
+		}
 	}
 
-	do {
-		n = read(STDIN_FILENO, &c, 1);
-	} while (n < 0 && errno == EINTR);
-
-	if (n <= 0) {
-		return -1;
-	}
-
-	return posix_utf8_finish(obj, c);
+	result = posix_utf8_finish(obj, c);
+	console_secure_wipe(&c, sizeof(c)); /* typed input may be a password */
+	return result;
 }
 
+/* poll() instead of select(): no FD_SETSIZE limit, no fd_set to overflow. */
 static bool posix_wait_readable(int fd, int timeout_ms)
 {
-	fd_set fds;
-	struct timeval tv;
-	FD_ZERO(&fds);
-	FD_SET(fd, &fds);
-	tv.tv_sec = timeout_ms / 1000;
-	tv.tv_usec = (timeout_ms % 1000) * 1000;
-	return select(fd + 1, &fds, NULL, NULL, &tv) > 0;
+	struct pollfd pfd;
+
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	return poll(&pfd, 1, timeout_ms) > 0;
+}
+
+/* Parses an unsigned decimal parameter of an escape sequence: at most 5 digits
+ * (so no overflow is possible). Returns -1 if there is no digit. `*end` is set
+ * to the first unparsed character. */
+static int posix_parse_param(const char *s, const char **end)
+{
+	int v = 0;
+	int digits = 0;
+
+	while (digits < 5 && s[digits] >= '0' && s[digits] <= '9') {
+		v = v * 10 + (s[digits] - '0');
+		digits++;
+	}
+	*end = s + digits;
+	return digits > 0 ? v : -1;
 }
 
 /* xterm modifier parameter: 1 + (shift=1, alt=2, ctrl=4, meta=8). */
 static void posix_apply_modifier_param(console_key_event_t *ev, int m)
 {
-	if (m > 1) {
+	if (m > 1 && m <= 99999) {
 		m -= 1;
 		ev->shift = (m & 1) != 0;
 		ev->alt = (m & (2 | 8)) != 0;
@@ -419,11 +463,12 @@ bool posix_common_read_event(console_object *obj, console_key_event_t *ev)
 		{
 			unsigned char final = seq[len - 1];
 			const char *params = (const char *) (seq + 1);
-			const char *semi = strchr(params, ';');
-			int code = atoi(params);
+			const char *after = params;
+			int code = posix_parse_param(params, &after);
 
-			if (semi) {
-				posix_apply_modifier_param(ev, atoi(semi + 1));
+			if (*after == ';') {
+				const char *after_mod = after;
+				posix_apply_modifier_param(ev, posix_parse_param(after + 1, &after_mod));
 			}
 
 			switch (final) {
@@ -490,9 +535,9 @@ bool posix_common_key_available(console_object *obj)
 bool posix_common_enable_raw_mode(console_object *obj)
 {
 	posix_backend_data *data = posix_common_data(obj);
-	struct termios raw;
+	struct termios raw = {0};
 
-	if (!isatty(STDIN_FILENO)) {
+	if (data == NULL || !isatty(STDIN_FILENO)) {
 		return false;
 	}
 	if (!data->termios_saved) {
@@ -502,10 +547,10 @@ bool posix_common_enable_raw_mode(console_object *obj)
 		data->termios_saved = true;
 	}
 	raw = data->orig_termios;
-	raw.c_iflag &= ~(unsigned long) (BRKINT | ICRNL | INPCK | ISTRIP | IXON);
-	raw.c_oflag &= ~(unsigned long) (OPOST);
-	raw.c_cflag |= (unsigned long) (CS8);
-	raw.c_lflag &= ~(unsigned long) (ECHO | ICANON | IEXTEN | ISIG);
+	raw.c_iflag &= (tcflag_t) ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+	raw.c_oflag &= (tcflag_t) ~(OPOST);
+	raw.c_cflag |= (tcflag_t) (CS8);
+	raw.c_lflag &= (tcflag_t) ~(ECHO | ICANON | IEXTEN | ISIG);
 	raw.c_cc[VMIN] = 1;
 	raw.c_cc[VTIME] = 0;
 
@@ -521,6 +566,9 @@ bool posix_common_enable_raw_mode(console_object *obj)
 bool posix_common_disable_raw_mode(console_object *obj)
 {
 	posix_backend_data *data = posix_common_data(obj);
+	if (data == NULL) {
+		return false;
+	}
 	if (!data->termios_saved) {
 		return true;
 	}
@@ -536,9 +584,9 @@ bool posix_common_disable_raw_mode(console_object *obj)
 static bool posix_set_lflag(console_object *obj, tcflag_t flag, bool enabled)
 {
 	posix_backend_data *data = posix_common_data(obj);
-	struct termios t;
+	struct termios t = {0};
 
-	if (!isatty(STDIN_FILENO)) {
+	if (data == NULL || !isatty(STDIN_FILENO)) {
 		return false;
 	}
 	if (tcgetattr(STDIN_FILENO, &t) != 0) {
@@ -551,7 +599,7 @@ static bool posix_set_lflag(console_object *obj, tcflag_t flag, bool enabled)
 	if (enabled) {
 		t.c_lflag |= flag;
 	} else {
-		t.c_lflag &= ~flag;
+		t.c_lflag &= (tcflag_t) ~flag;
 	}
 	return tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0;
 }
@@ -559,7 +607,7 @@ static bool posix_set_lflag(console_object *obj, tcflag_t flag, bool enabled)
 bool posix_common_enable_echo(console_object *obj)
 {
 	if (posix_set_lflag(obj, ECHO, true)) {
-		posix_common_data(obj)->echo_active = true;
+		posix_common_data(obj)->echo_active = true; /* non-NULL: set_lflag checked it */
 		return true;
 	}
 	return false;
@@ -587,19 +635,44 @@ bool posix_common_set_canonical_mode(console_object *obj, bool enabled)
 /* Cursor manipulation                                                  */
 /* ------------------------------------------------------------------ */
 
+/* Strictly parses a cursor position report "ESC [ row ; col R". */
+static bool posix_parse_cpr(const char *buf, int *row, int *col)
+{
+	const char *p = buf;
+	int r, c;
+
+	if (p[0] != '\x1b' || p[1] != '[') {
+		return false;
+	}
+	r = posix_parse_param(p + 2, &p);
+	if (r < 1 || *p != ';') {
+		return false;
+	}
+	c = posix_parse_param(p + 1, &p);
+	if (c < 1 || p[0] != 'R' || p[1] != '\0') {
+		return false;
+	}
+	*row = r;
+	*col = c;
+	return true;
+}
+
 bool posix_common_get_cursor_position(console_object *obj, int *x, int *y)
 {
-	char buf[32];
+	char buf[32] = {0};
 	size_t i = 0;
 	int row = 0, col = 0;
 	(void) obj;
 
+	*x = 0;
+	*y = 0;
 	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-		*x = 0; *y = 0;
 		return false;
 	}
 
-	posix_common_write("\x1b[6n", 4);
+	if (!posix_common_write("\x1b[6n", 4)) {
+		return false;
+	}
 
 	while (i < sizeof(buf) - 1) {
 		if (!posix_wait_readable(STDIN_FILENO, 200)) break;
@@ -609,19 +682,24 @@ bool posix_common_get_cursor_position(console_object *obj, int *x, int *y)
 	}
 	buf[i] = '\0';
 
-	if (sscanf(buf, "\x1b[%d;%dR", &row, &col) == 2 && row >= 1 && col >= 1) {
+	if (posix_parse_cpr(buf, &row, &col)) {
 		*x = col - 1;
 		*y = row - 1;
 		return true;
 	}
-	*x = 0; *y = 0;
 	return false;
 }
 
 void posix_common_set_cursor_position(console_object *obj, int x, int y)
 {
 	(void) obj;
-	posix_common_writef("\x1b[%d;%dH", y + 1, x + 1);
+	/* Backend entry points are called with already validated values, but
+	 * clamp anyway so x + 1 / y + 1 can never overflow. */
+	if (x < 0) x = 0;
+	if (y < 0) y = 0;
+	if (x > CONSOLE_MAX_COORD) x = CONSOLE_MAX_COORD;
+	if (y > CONSOLE_MAX_COORD) y = CONSOLE_MAX_COORD;
+	(void) posix_common_writef("\x1b[%d;%dH", y + 1, x + 1);
 }
 
 void posix_common_move_cursor(console_object *obj, console_move_direction dir, int count)
@@ -629,6 +707,7 @@ void posix_common_move_cursor(console_object *obj, console_move_direction dir, i
 	char letter;
 	(void) obj;
 	if (count <= 0) count = 1;
+	if (count > CONSOLE_MAX_COORD) count = CONSOLE_MAX_COORD;
 	switch (dir) {
 		case CONSOLE_MOVE_UP: letter = 'A'; break;
 		case CONSOLE_MOVE_DOWN: letter = 'B'; break;
@@ -636,7 +715,7 @@ void posix_common_move_cursor(console_object *obj, console_move_direction dir, i
 		case CONSOLE_MOVE_LEFT: letter = 'D'; break;
 		default: return;
 	}
-	posix_common_writef("\x1b[%d%c", count, letter);
+	(void) posix_common_writef("\x1b[%d%c", count, letter);
 }
 
 void posix_common_show_cursor(console_object *obj) { (void) obj; posix_common_write("\x1b[?25h", 6); }

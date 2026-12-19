@@ -2,6 +2,7 @@
 
 #include "php_console_key_event.h"
 #include "php_console_enums.h"
+#include "php_console_util.h"
 #include "zend_exceptions.h"
 
 zend_class_entry *console_ce_KeyEvent;
@@ -99,45 +100,22 @@ void php_console_register_key_event_class(void)
 	}
 }
 
-/* Encodes a Unicode codepoint as UTF-8; invalid values become U+FFFD. */
-static size_t key_event_utf8(zend_long cp, char *out)
-{
-	if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-		cp = 0xFFFD;
-	}
-	if (cp < 0x80) {
-		out[0] = (char) cp;
-		return 1;
-	}
-	if (cp < 0x800) {
-		out[0] = (char) (0xC0 | (cp >> 6));
-		out[1] = (char) (0x80 | (cp & 0x3F));
-		return 2;
-	}
-	if (cp < 0x10000) {
-		out[0] = (char) (0xE0 | (cp >> 12));
-		out[1] = (char) (0x80 | ((cp >> 6) & 0x3F));
-		out[2] = (char) (0x80 | (cp & 0x3F));
-		return 3;
-	}
-	out[0] = (char) (0xF0 | (cp >> 18));
-	out[1] = (char) (0x80 | ((cp >> 12) & 0x3F));
-	out[2] = (char) (0x80 | ((cp >> 6) & 0x3F));
-	out[3] = (char) (0x80 | (cp & 0x3F));
-	return 4;
-}
-
 zend_object *php_console_key_event_create(const console_key_event_t *ev)
 {
+	static const console_key_event_t empty = { CONSOLE_KEY_UNKNOWN, -1, false, false, false };
 	zend_object *obj = zend_objects_new(console_ce_KeyEvent);
 	zend_object *key = NULL;
-	char buf[4];
+	char buf[4] = {0};
 	size_t len = 0;
+
+	if (ev == NULL) {
+		ev = &empty;
+	}
 
 	object_properties_init(obj, console_ce_KeyEvent);
 
 	if (ev->codepoint >= 0) {
-		len = key_event_utf8(ev->codepoint, buf);
+		len = console_utf8_encode(ev->codepoint, buf);
 	}
 	/* Printable characters carry no Key; anything else gets a Key case
 	 * (Key::UNKNOWN for unrecognized input). */

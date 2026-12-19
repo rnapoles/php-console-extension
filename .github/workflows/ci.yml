@@ -52,6 +52,32 @@ jobs:
         run: |
           find extension/tests -name '*.diff' -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
 
+  hardening:
+    name: Hardening / ${{ matrix.cc }} ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc,   mode: hardened }
+          - { cc: clang, mode: hardened }
+          - { cc: gcc,   mode: ubsan }
+          - { cc: gcc,   mode: valgrind }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          tools: phpize, php-config
+          coverage: none
+
+      - name: Install clang / valgrind
+        run: sudo apt-get update && sudo apt-get install -y clang valgrind
+
+      - name: Build and test
+        run: scripts/hardened-build.sh ${{ matrix.cc }} ${{ matrix.mode }}
+
   windows:
     name: Windows / PHP ${{ matrix.php }} ${{ matrix.ts }}
     runs-on: windows-2022

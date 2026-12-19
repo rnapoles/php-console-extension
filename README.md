@@ -230,7 +230,7 @@ Linux, macOS and FreeBSD are all POSIX terminals driven by `termios(3)` and ANSI
 
 ## Security
 
-The C sources were audited; findings and fixes are documented in [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md). `Console::setTitle()` strips control characters, cursor coordinates are range checked (`0..32767`), and `readLine()` / `readPassword()` decode UTF-8 strictly.
+The C sources were audited; findings and fixes are documented in [docs/SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md), with the C hardening pass in [docs/security/](docs/security/) (risk summary, key changes, compiler and sanitizer flags). Passwords read with `readPassword()` are wiped from every internal buffer, lines are capped at 1 MiB, and only `get_module` is exported from the shared object. `Console::setTitle()` strips control characters, cursor coordinates are range checked (`0..32767`), and `readLine()` / `readPassword()` decode UTF-8 strictly.
 
 ## Known limitations
 

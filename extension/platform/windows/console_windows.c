@@ -75,8 +75,11 @@ static win_backend_data *wdata(console_object *obj)
 
 static void win_vt_write(win_backend_data *d, const char *s, size_t len)
 {
-	DWORD written;
-	WriteConsoleA(d->h_out, s, (DWORD) len, &written, NULL);
+	DWORD written = 0;
+	if (d == NULL || s == NULL || len == 0 || len > (size_t) MAXDWORD) {
+		return;
+	}
+	(void) WriteConsoleA(d->h_out, s, (DWORD) len, &written, NULL); /* best effort */
 }
 
 #define WIN_VT(d, literal) win_vt_write((d), (literal), sizeof(literal) - 1)
@@ -114,12 +117,18 @@ static bool win_try_enable_vt(win_backend_data *d)
 
 static wchar_t *utf8_to_wide(const char *s)
 {
-	int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+	int wlen;
 	wchar_t *w;
+	if (s == NULL) return NULL;
+	wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
 	if (wlen <= 0) return NULL;
-	w = (wchar_t *) malloc((size_t) wlen * sizeof(wchar_t));
+	w = (wchar_t *) calloc((size_t) wlen, sizeof(wchar_t)); /* overflow-checked product */
 	if (!w) return NULL;
-	MultiByteToWideChar(CP_UTF8, 0, s, -1, w, wlen);
+	if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, wlen) <= 0) {
+		free(w);
+		return NULL;
+	}
+	w[wlen - 1] = L'\0';
 	return w;
 }
 
@@ -145,7 +154,7 @@ static zend_string *wide_to_utf8(const wchar_t *w)
 static bool win_init(console_object *obj)
 {
 	win_backend_data *d = calloc(1, sizeof(win_backend_data));
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 
 	if (!d) {
 		return false;
@@ -195,7 +204,7 @@ static void win_shutdown(console_object *obj)
 	}
 	SetConsoleTextAttribute(d->h_out_primary, d->default_attrs);
 	{
-		CONSOLE_CURSOR_INFO ci;
+		CONSOLE_CURSOR_INFO ci = {0};
 		if (GetConsoleCursorInfo(d->h_out_primary, &ci)) {
 			ci.bVisible = TRUE;
 			SetConsoleCursorInfo(d->h_out_primary, &ci);
@@ -215,6 +224,7 @@ static void win_shutdown(console_object *obj)
 static void win_fill_region(console_object *obj, COORD start, DWORD count)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 	DWORD written;
 	FillConsoleOutputCharacterW(d->h_out, L' ', count, start, &written);
 	FillConsoleOutputAttribute(d->h_out, d->current_attrs, count, start, &written);
@@ -223,12 +233,13 @@ static void win_fill_region(console_object *obj, COORD start, DWORD count)
 static void win_clear(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b[2J\x1b[H");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	COORD origin = {0, 0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	win_fill_region(obj, origin, (DWORD) info.dwSize.X * (DWORD) info.dwSize.Y);
@@ -238,13 +249,14 @@ static void win_clear(console_object *obj)
 static void win_clear_line(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b[2K");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
-	COORD start;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
+	COORD start = {0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	start.X = 0;
 	start.Y = info.dwCursorPosition.Y;
@@ -254,12 +266,13 @@ static void win_clear_line(console_object *obj)
 static void win_clear_to_eol(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b[0K");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	win_fill_region(obj, info.dwCursorPosition, (DWORD) (info.dwSize.X - info.dwCursorPosition.X));
 }
@@ -267,13 +280,14 @@ static void win_clear_to_eol(console_object *obj)
 static void win_clear_to_bol(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b[1K");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
-	COORD start;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
+	COORD start = {0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	start.X = 0;
 	start.Y = info.dwCursorPosition.Y;
@@ -283,12 +297,13 @@ static void win_clear_to_bol(console_object *obj)
 static void win_clear_to_eos(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b[0J");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	DWORD remaining;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	remaining = (DWORD) (info.dwSize.X - info.dwCursorPosition.X)
@@ -299,12 +314,13 @@ static void win_clear_to_eos(console_object *obj)
 static void win_clear_to_bos(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b[1J");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	COORD origin = {0, 0};
 	DWORD count;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
@@ -315,7 +331,8 @@ static void win_clear_to_bos(console_object *obj)
 static bool win_get_size(console_object *obj, int *width, int *height)
 {
 	win_backend_data *d = wdata(obj);
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (d == NULL) { return false; }
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) {
 		*width = 80; *height = 24;
 		return false;
@@ -328,12 +345,13 @@ static bool win_get_size(console_object *obj, int *width, int *height)
 static void win_save_cursor(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b" "7");
 		return;
 	}
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	if (GetConsoleScreenBufferInfo(d->h_out, &info)) {
 		d->saved_cursor = info.dwCursorPosition;
 		d->cursor_saved = true;
@@ -343,6 +361,7 @@ static void win_save_cursor(console_object *obj)
 static void win_restore_cursor(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		WIN_VT(d, "\x1b" "8");
@@ -356,6 +375,7 @@ static void win_restore_cursor(console_object *obj)
 static void win_enter_alt_screen(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 	HANDLE alt;
 
 	if (d->vt_enabled) {
@@ -381,6 +401,7 @@ static void win_enter_alt_screen(console_object *obj)
 static void win_leave_alt_screen(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		if (d->vt_alt) {
@@ -404,6 +425,7 @@ static void win_leave_alt_screen(console_object *obj)
 static void win_set_attribute(console_object *obj, const char *attr_name, bool enabled)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 	WORD bit = 0;
 
 	if (d->vt_enabled) {
@@ -450,6 +472,7 @@ static void win_set_attribute(console_object *obj, const char *attr_name, bool e
 static void win_reset_attributes(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 
 	if (d->vt_enabled) {
 		d->vt_bold = false;
@@ -481,6 +504,7 @@ static WORD win_base_color_bits(zend_long color_index, bool background)
 static void win_apply_color(console_object *obj, zend_long color, bool background)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 	WORD fg_mask = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY;
 	WORD bg_mask = BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE | BACKGROUND_INTENSITY;
 	WORD mask = background ? bg_mask : fg_mask;
@@ -531,7 +555,8 @@ static void win_set_bg_color(console_object *obj, zend_long color) { win_apply_c
 static bool win_next_key_event(console_object *obj, KEY_EVENT_RECORD *out)
 {
 	win_backend_data *d = wdata(obj);
-	INPUT_RECORD rec;
+	if (d == NULL) { return false; }
+	INPUT_RECORD rec = {0};
 	DWORD read;
 
 	for (;;) {
@@ -540,6 +565,7 @@ static bool win_next_key_event(console_object *obj, KEY_EVENT_RECORD *out)
 		}
 		if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown) {
 			*out = rec.Event.KeyEvent;
+			SecureZeroMemory(&rec, sizeof(rec)); /* typed input may be a password */
 			return true;
 		}
 		/* Ignore mouse/window/focus events for read()/readKey(). */
@@ -548,7 +574,7 @@ static bool win_next_key_event(console_object *obj, KEY_EVENT_RECORD *out)
 
 static zend_long win_read_char(console_object *obj)
 {
-	KEY_EVENT_RECORD ev;
+	KEY_EVENT_RECORD ev = {0};
 	for (;;) {
 		WCHAR ch;
 		if (!win_next_key_event(obj, &ev)) return -1;
@@ -561,18 +587,23 @@ static zend_long win_read_char(console_object *obj)
 		if (ch >= 0xD800 && ch <= 0xDBFF) {
 			/* High surrogate: combine with the low half (next event) so
 			 * non-BMP characters come out as one valid codepoint. */
-			KEY_EVENT_RECORD lo;
+			KEY_EVENT_RECORD lo = {0};
+			zend_long cp = 0xFFFD;
 			if (win_next_key_event(obj, &lo)
 				&& lo.uChar.UnicodeChar >= 0xDC00 && lo.uChar.UnicodeChar <= 0xDFFF) {
-				return 0x10000 + (((zend_long) ch - 0xD800) << 10)
+				cp = 0x10000 + (((zend_long) ch - 0xD800) << 10)
 					+ ((zend_long) lo.uChar.UnicodeChar - 0xDC00);
 			}
-			return 0xFFFD;
+			SecureZeroMemory(&lo, sizeof(lo));
+			SecureZeroMemory(&ev, sizeof(ev));
+			return cp;
 		}
-		if (ch >= 0xDC00 && ch <= 0xDFFF) {
-			return 0xFFFD; /* lone low surrogate */
+		{
+			zend_long cp = (ch >= 0xDC00 && ch <= 0xDFFF) ? 0xFFFD /* lone low surrogate */
+				: (zend_long) ch;
+			SecureZeroMemory(&ev, sizeof(ev)); /* typed input may be a password */
+			return cp;
 		}
-		return (zend_long) ch;
 	}
 }
 
@@ -618,7 +649,7 @@ static bool win_is_modifier_vk(WORD vk)
 
 static bool win_read_event(console_object *obj, console_key_event_t *ev)
 {
-	KEY_EVENT_RECORD kev;
+	KEY_EVENT_RECORD kev = {0};
 	DWORD state;
 	WCHAR ch;
 
@@ -648,7 +679,7 @@ static bool win_read_event(console_object *obj, console_key_event_t *ev)
 
 	if (ch >= 0xD800 && ch <= 0xDBFF) {
 		/* High surrogate: the low half arrives as the next key event. */
-		KEY_EVENT_RECORD low;
+		KEY_EVENT_RECORD low = {0};
 		if (win_next_key_event(obj, &low)
 			&& low.uChar.UnicodeChar >= 0xDC00 && low.uChar.UnicodeChar <= 0xDFFF) {
 			ev->codepoint = 0x10000 + (((zend_long) ch - 0xD800) << 10)
@@ -684,8 +715,9 @@ static zend_long win_read_key(console_object *obj)
 static bool win_key_available(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return false; }
 	DWORD count = 0;
-	INPUT_RECORD peek[16];
+	INPUT_RECORD peek[16] = {0};
 	DWORD n = 0;
 	DWORD i;
 
@@ -712,6 +744,7 @@ static bool win_key_available(console_object *obj)
 static bool win_enable_raw_mode(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return false; }
 	DWORD mode;
 	if (!GetConsoleMode(d->h_in, &mode)) return false;
 	mode &= (DWORD) ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
@@ -721,12 +754,14 @@ static bool win_enable_raw_mode(console_object *obj)
 static bool win_disable_raw_mode(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return false; }
 	return d->in_mode_valid && SetConsoleMode(d->h_in, d->orig_in_mode) != 0;
 }
 
 static bool win_enable_echo(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return false; }
 	DWORD mode;
 	if (!GetConsoleMode(d->h_in, &mode)) return false;
 	mode |= ENABLE_ECHO_INPUT;
@@ -736,6 +771,7 @@ static bool win_enable_echo(console_object *obj)
 static bool win_disable_echo(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return false; }
 	DWORD mode;
 	if (!GetConsoleMode(d->h_in, &mode)) return false;
 	mode &= (DWORD) ~ENABLE_ECHO_INPUT;
@@ -745,6 +781,7 @@ static bool win_disable_echo(console_object *obj)
 static bool win_set_canonical_mode(console_object *obj, bool enabled)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return false; }
 	DWORD mode;
 	if (!GetConsoleMode(d->h_in, &mode)) return false;
 	if (enabled) mode |= ENABLE_LINE_INPUT;
@@ -759,7 +796,8 @@ static bool win_set_canonical_mode(console_object *obj, bool enabled)
 static bool win_get_cursor_position(console_object *obj, int *x, int *y)
 {
 	win_backend_data *d = wdata(obj);
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (d == NULL) { return false; }
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) {
 		*x = 0; *y = 0;
 		return false;
@@ -772,7 +810,8 @@ static bool win_get_cursor_position(console_object *obj, int *x, int *y)
 static void win_set_cursor_position(console_object *obj, int x, int y)
 {
 	win_backend_data *d = wdata(obj);
-	COORD c;
+	if (d == NULL) { return; }
+	COORD c = {0};
 	if (x < 0) x = 0;
 	if (y < 0) y = 0;
 	if (x > SHRT_MAX) x = SHRT_MAX;
@@ -785,7 +824,8 @@ static void win_set_cursor_position(console_object *obj, int x, int y)
 static void win_move_cursor(console_object *obj, console_move_direction dir, int count)
 {
 	win_backend_data *d = wdata(obj);
-	CONSOLE_SCREEN_BUFFER_INFO info;
+	if (d == NULL) { return; }
+	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 	int x, y, max_x, max_y;
 	if (!GetConsoleScreenBufferInfo(d->h_out, &info)) return;
 	if (count <= 0) count = 1;
@@ -799,13 +839,14 @@ static void win_move_cursor(console_object *obj, console_move_direction dir, int
 		case CONSOLE_MOVE_DOWN: y += count; break;
 		case CONSOLE_MOVE_LEFT: x -= count; break;
 		case CONSOLE_MOVE_RIGHT: x += count; break;
+		default: return;
 	}
 	if (x < 0) x = 0;
 	if (y < 0) y = 0;
 	if (x > max_x) x = max_x;
 	if (y > max_y) y = max_y;
 	{
-		COORD c;
+		COORD c = {0};
 		c.X = (SHORT) x;
 		c.Y = (SHORT) y;
 		SetConsoleCursorPosition(d->h_out, c);
@@ -815,7 +856,8 @@ static void win_move_cursor(console_object *obj, console_move_direction dir, int
 static void win_show_cursor(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
-	CONSOLE_CURSOR_INFO ci;
+	if (d == NULL) { return; }
+	CONSOLE_CURSOR_INFO ci = {0};
 	if (GetConsoleCursorInfo(d->h_out, &ci)) {
 		ci.bVisible = TRUE;
 		SetConsoleCursorInfo(d->h_out, &ci);
@@ -825,7 +867,8 @@ static void win_show_cursor(console_object *obj)
 static void win_hide_cursor(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
-	CONSOLE_CURSOR_INFO ci;
+	if (d == NULL) { return; }
+	CONSOLE_CURSOR_INFO ci = {0};
 	if (GetConsoleCursorInfo(d->h_out, &ci)) {
 		ci.bVisible = FALSE;
 		SetConsoleCursorInfo(d->h_out, &ci);
@@ -839,6 +882,7 @@ static void win_hide_cursor(console_object *obj)
 static void win_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 	memset(caps, 0, sizeof(*caps));
 
 	caps->color = _isatty(_fileno(stdout)) != 0;
@@ -891,6 +935,7 @@ static zend_string *win_get_title(console_object *obj)
 static void win_beep(console_object *obj)
 {
 	win_backend_data *d = wdata(obj);
+	if (d == NULL) { return; }
 	DWORD written;
 	WriteConsoleA(d->h_out, "\a", 1, &written, NULL);
 }

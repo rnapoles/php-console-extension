@@ -29,12 +29,16 @@ ZEND_DECLARE_MODULE_GLOBALS(console)
  * dereference a NULL cache (config.m4 builds with
  * -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1).
  */
-static PHP_GINIT_FUNCTION(console)
+static void php_console_ginit(void *globals_ptr)
 {
+	zend_console_globals *globals = (zend_console_globals *) globals_ptr;
+
 #if defined(ZTS) && defined(COMPILE_DL_CONSOLE)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
-	memset(console_globals, 0, sizeof(zend_console_globals));
+	if (globals != NULL) {
+		memset(globals, 0, sizeof(*globals));
+	}
 }
 
 PHP_MINIT_FUNCTION(console)
@@ -101,7 +105,7 @@ zend_module_entry console_module_entry = {
 	PHP_MINFO(console),
 	PHP_CONSOLE_VERSION,
 	PHP_MODULE_GLOBALS(console),
-	PHP_GINIT(console),
+	php_console_ginit,
 	NULL, /* GSHUTDOWN */
 	NULL, /* post-deactivate */
 	STANDARD_MODULE_PROPERTIES_EX
@@ -111,5 +115,6 @@ zend_module_entry console_module_entry = {
 #ifdef ZTS
 ZEND_TSRMLS_CACHE_DEFINE()
 #endif
+ZEND_DLEXPORT zend_module_entry *get_module(void);
 ZEND_GET_MODULE(console)
 #endif

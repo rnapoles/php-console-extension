@@ -17,6 +17,7 @@
 #include "php_console_enums.h"
 #include "php_console_capabilities.h"
 #include "php_console_key_event.h"
+#include "php_console_util.h"
 #include "php_console_arginfo.h"
 #include "zend_exceptions.h"
 #include "zend_smart_str.h"
@@ -25,10 +26,8 @@
 
 zend_class_entry *console_ce_Console;
 
-/* Largest coordinate / repeat count accepted from userland. Matches the
- * Windows COORD (SHORT) limit and keeps every int computation in the
- * backends free of overflow. */
-#define CONSOLE_MAX_COORD 32767
+/* Longest line readLine()/readPassword() will accumulate (bytes). */
+#define CONSOLE_LINE_MAX ((size_t) 1048576)
 
 /* Longest window title passed to a backend (bytes, after sanitizing). */
 #define CONSOLE_TITLE_MAX 4096
@@ -46,6 +45,18 @@ static const console_backend_t console_null_backend = { .name = "none" };
 				"%s is not supported by the console backend on this platform", (label)); \
 			RETURN_THROWS(); \
 		} \
+	} while (0)
+
+/* Returns an enum case or throws if it is (impossibly) not registered, so a
+ * NULL zend_object* can never reach RETURN_OBJ_COPY(). */
+#define CONSOLE_RETURN_CASE(expr) \
+	do { \
+		zend_object *case_ = (expr); \
+		if (UNEXPECTED(case_ == NULL)) { \
+			zend_throw_error(NULL, "Internal error: enum case is not registered"); \
+			RETURN_THROWS(); \
+		} \
+		RETURN_OBJ_COPY(case_); \
 	} while (0)
 
 /* ------------------------------------------------------------------ */
@@ -232,6 +243,11 @@ static PHP_METHOD(Console, setAttribute)
 	CONSOLE_REQUIRE(obj->backend->set_attribute, "setAttribute()");
 
 	php_console_enum_read_value(Z_OBJ_P(attribute), &value);
+	if (UNEXPECTED(Z_TYPE(value) != IS_STRING)) {
+		zval_ptr_dtor(&value);
+		zend_throw_error(NULL, "Internal error: TextAttribute has no string value");
+		RETURN_THROWS();
+	}
 	obj->backend->set_attribute(obj, Z_STRVAL(value), enabled);
 	zval_ptr_dtor(&value);
 }
@@ -259,6 +275,11 @@ static PHP_METHOD(Console, setForegroundColor)
 	CONSOLE_REQUIRE(obj->backend->set_foreground_color, "setForegroundColor()");
 
 	php_console_enum_read_value(Z_OBJ_P(color), &value);
+	if (UNEXPECTED(Z_TYPE(value) != IS_LONG)) {
+		zval_ptr_dtor(&value);
+		zend_throw_error(NULL, "Internal error: Color has no int value");
+		RETURN_THROWS();
+	}
 	obj->fg_color = Z_LVAL(value);
 	obj->backend->set_foreground_color(obj, obj->fg_color);
 }
@@ -267,7 +288,7 @@ static PHP_METHOD(Console, getForegroundColor)
 {
 	console_object *obj = CONSOLE_THIS();
 	ZEND_PARSE_PARAMETERS_NONE();
-	RETURN_OBJ_COPY(php_console_color_case(obj->fg_color));
+	CONSOLE_RETURN_CASE(php_console_color_case(obj->fg_color));
 }
 
 static PHP_METHOD(Console, setBackgroundColor)
@@ -283,6 +304,11 @@ static PHP_METHOD(Console, setBackgroundColor)
 	CONSOLE_REQUIRE(obj->backend->set_background_color, "setBackgroundColor()");
 
 	php_console_enum_read_value(Z_OBJ_P(color), &value);
+	if (UNEXPECTED(Z_TYPE(value) != IS_LONG)) {
+		zval_ptr_dtor(&value);
+		zend_throw_error(NULL, "Internal error: Color has no int value");
+		RETURN_THROWS();
+	}
 	obj->bg_color = Z_LVAL(value);
 	obj->backend->set_background_color(obj, obj->bg_color);
 }
@@ -291,7 +317,7 @@ static PHP_METHOD(Console, getBackgroundColor)
 {
 	console_object *obj = CONSOLE_THIS();
 	ZEND_PARSE_PARAMETERS_NONE();
-	RETURN_OBJ_COPY(php_console_color_case(obj->bg_color));
+	CONSOLE_RETURN_CASE(php_console_color_case(obj->bg_color));
 }
 
 /* ------------------------------------------------------------------ */
@@ -309,7 +335,7 @@ static PHP_METHOD(Console, read)
 static PHP_METHOD(Console, readEvent)
 {
 	console_object *obj = CONSOLE_THIS();
-	console_key_event_t ev;
+	console_key_event_t ev = {0};
 	ZEND_PARSE_PARAMETERS_NONE();
 	CONSOLE_REQUIRE(obj->backend->read_event, "readEvent()");
 	if (!obj->backend->read_event(obj, &ev)) {
@@ -328,7 +354,7 @@ static PHP_METHOD(Console, readKey)
 	ZEND_PARSE_PARAMETERS_NONE();
 	CONSOLE_REQUIRE(obj->backend->read_key, "readKey()");
 	key_id = obj->backend->read_key(obj);
-	RETURN_OBJ_COPY(php_console_key_case((console_key_id) key_id));
+	CONSOLE_RETURN_CASE(php_console_key_case((console_key_id) key_id));
 }
 
 static PHP_METHOD(Console, keyAvailable)
@@ -339,14 +365,85 @@ static PHP_METHOD(Console, keyAvailable)
 	RETURN_BOOL(obj->backend->key_available(obj));
 }
 
+/* ------------------------------------------------------------------ */
+/* Line input                                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Growable byte buffer for readLine()/readPassword(). It uses libc
+ * malloc/free (never bails out on failure, unlike emalloc) so that a
+ * password can always be wiped before the memory is released, and it never
+ * grows beyond CONSOLE_LINE_MAX.
+ */
+typedef struct {
+	char  *data;
+	size_t len;
+	size_t cap;
+} console_line_buf;
+
+static void console_line_buf_free(console_line_buf *b, bool wipe)
+{
+	if (b->data != NULL) {
+		if (wipe) {
+			console_secure_wipe(b->data, b->cap);
+		}
+		free(b->data);
+	}
+	b->data = NULL;
+	b->len = 0;
+	b->cap = 0;
+}
+
+/* Ensures room for `extra` more bytes. Returns false on size-cap violation,
+ * arithmetic overflow or allocation failure (the buffer is left intact). */
+static bool console_line_buf_reserve(console_line_buf *b, size_t extra, bool wipe)
+{
+	size_t need, newcap;
+	char *tmp;
+
+	if (extra > CONSOLE_LINE_MAX - b->len) {
+		return false;
+	}
+	need = b->len + extra;
+	if (need <= b->cap) {
+		return true;
+	}
+
+	newcap = b->cap != 0 ? b->cap : 128;
+	while (newcap < need) {
+		newcap = (newcap > CONSOLE_LINE_MAX / 2) ? CONSOLE_LINE_MAX : newcap * 2;
+	}
+
+	tmp = malloc(newcap);
+	if (tmp == NULL) {
+		return false;
+	}
+	if (b->len != 0) {
+		memcpy(tmp, b->data, b->len);
+	}
+	if (b->data != NULL) {
+		if (wipe) {
+			console_secure_wipe(b->data, b->cap); /* old copy of the secret */
+		}
+		free(b->data);
+	}
+	b->data = tmp;
+	b->cap = newcap;
+	return true;
+}
+
 /* Shared by readLine()/readPassword(): reads until \n, \r or EOF.
- * Returns NULL (-> PHP null) on immediate EOF with no data read. */
+ * Returns NULL (-> PHP null) on immediate EOF with no data read, and NULL
+ * with a pending exception on error (echo cannot be disabled, line too long,
+ * out of memory). Passwords are wiped from every temporary copy. */
 static zend_string *console_read_line_impl(console_object *obj, bool is_password)
 {
-	smart_str buf = {0};
-	zend_long c;
+	console_line_buf buf = {0};
+	zend_string *result = NULL;
+	zend_long c = 0;
 	bool got_any = false;
 	bool restore_echo = false;
+	bool failed = false;
 
 	if (is_password) {
 		if (obj->backend->disable_echo && obj->backend->disable_echo(obj)) {
@@ -362,47 +459,47 @@ static zend_string *console_read_line_impl(console_object *obj, bool is_password
 	}
 
 	while (obj->backend->read_char && (c = obj->backend->read_char(obj)) >= 0) {
+		char enc[4] = {0};
+		size_t n;
+
 		got_any = true;
 		if (c == '\n' || c == '\r') {
 			break;
 		}
-		if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) {
-			c = 0xFFFD; /* never emit invalid UTF-8 */
-		}
-		if (c < 0x80) {
-			smart_str_appendc(&buf, (char) c);
+		n = console_utf8_encode(c, enc); /* never emits invalid UTF-8 */
+		if (!console_line_buf_reserve(&buf, n, is_password)) {
+			failed = true;
 		} else {
-			/* Re-encode the codepoint as UTF-8. */
-			char tmp[4];
-			int n = 0;
-			if (c < 0x800) {
-				tmp[n++] = (char) (0xC0 | (c >> 6));
-				tmp[n++] = (char) (0x80 | (c & 0x3F));
-			} else if (c < 0x10000) {
-				tmp[n++] = (char) (0xE0 | (c >> 12));
-				tmp[n++] = (char) (0x80 | ((c >> 6) & 0x3F));
-				tmp[n++] = (char) (0x80 | (c & 0x3F));
-			} else {
-				tmp[n++] = (char) (0xF0 | (c >> 18));
-				tmp[n++] = (char) (0x80 | ((c >> 12) & 0x3F));
-				tmp[n++] = (char) (0x80 | ((c >> 6) & 0x3F));
-				tmp[n++] = (char) (0x80 | (c & 0x3F));
-			}
-			smart_str_appendl(&buf, tmp, n);
+			memcpy(buf.data + buf.len, enc, n);
+			buf.len += n;
 		}
+		if (is_password) {
+			console_secure_wipe(enc, sizeof(enc));
+		}
+		if (failed) {
+			break;
+		}
+	}
+	if (is_password) {
+		console_secure_wipe(&c, sizeof(c));
 	}
 
 	if (restore_echo && obj->backend->enable_echo) {
-		obj->backend->enable_echo(obj);
+		(void) obj->backend->enable_echo(obj);
 	}
 
-	if (!got_any) {
-		smart_str_free(&buf);
+	if (failed) {
+		console_line_buf_free(&buf, is_password);
+		zend_throw_exception(zend_ce_exception,
+			"Input line is too long or memory could not be allocated", 0);
 		return NULL;
 	}
 
-	smart_str_0(&buf);
-	return buf.s;
+	if (got_any) {
+		result = zend_string_init(buf.data != NULL ? buf.data : "", buf.len, 0);
+	}
+	console_line_buf_free(&buf, is_password);
+	return result;
 }
 
 static PHP_METHOD(Console, readLine)

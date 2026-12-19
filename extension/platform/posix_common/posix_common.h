@@ -73,8 +73,8 @@ zend_string *posix_common_get_title(console_object *obj);
 void posix_common_beep(console_object *obj);
 
 /* Helpers shared with OS-specific overrides. */
-void posix_common_write(const char *data, size_t len);
-void posix_common_writef(const char *fmt, ...);
+bool posix_common_write(const char *data, size_t len);
+bool posix_common_writef(const char *fmt, ...);
 /* Copies an environment variable (under the TSRM env lock in ZTS builds). */
 bool posix_common_getenv(const char *name, char *buf, size_t size);
 posix_backend_data *posix_common_data(console_object *obj);
