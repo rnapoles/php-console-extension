@@ -21,8 +21,8 @@
 
 static void freebsd_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
-	char term_buf[64];
-	const char *term = posix_common_getenv("TERM", term_buf, sizeof(term_buf)) ? term_buf : NULL;
+	zend_string *term_z = posix_common_getenv("TERM");
+	const char *term = term_z ? ZSTR_VAL(term_z) : NULL;
 
 	posix_common_get_capabilities(obj, caps);
 
@@ -31,6 +31,9 @@ static void freebsd_get_capabilities(console_object *obj, php_console_caps_t *ca
 		caps->color256 = false;
 		caps->true_color = false;
 		caps->mouse = false;
+	}
+	if (term_z) {
+		zend_string_release(term_z);
 	}
 }
 

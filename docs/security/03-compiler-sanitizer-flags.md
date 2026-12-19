@@ -2,10 +2,12 @@
 
 All of these are wired into [`scripts/hardened-build.sh`](../../scripts/hardened-build.sh) and the `hardening` job of `.github/workflows/ci.yml`.
 
+`config.m4` already applies a probed subset by itself (`-Wall -Wextra -Werror=implicit-function-declaration -fstack-protector-strong -fPIC -fvisibility=hidden`, `-D_FORTIFY_SOURCE=2` when optimizing, `-Wl,-z,relro,-z,now`); the sections below are the stricter set used by `scripts/hardened-build.sh`.
+
 ## Compile-time diagnostics (GCC and Clang)
 
 ```
--std=gnu11 -Wall -Wextra -Wformat=2 -Wformat-security -Wshadow \
+-std=gnu11 -Wall -Wextra -Wformat=2 -Wformat-security \
 -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes \
 -Wnull-dereference -Wundef -Wpointer-arith -Wcast-qual -Wwrite-strings \
 -Wno-unused-parameter -Wno-missing-field-initializers

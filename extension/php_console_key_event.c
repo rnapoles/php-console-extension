@@ -28,11 +28,17 @@ static void key_event_init(zend_object *obj, zend_object *key, const char *ch, s
 	} else {
 		zend_update_property_null(console_ce_KeyEvent, obj, "key", sizeof("key") - 1);
 	}
+	if (UNEXPECTED(EG(exception))) {
+		return; /* e.g. constructor invoked twice: stop at the first readonly error */
+	}
 
 	if (ch) {
 		zend_update_property_stringl(console_ce_KeyEvent, obj, "char", sizeof("char") - 1, ch, ch_len);
 	} else {
 		zend_update_property_null(console_ce_KeyEvent, obj, "char", sizeof("char") - 1);
+	}
+	if (UNEXPECTED(EG(exception))) {
+		return;
 	}
 
 	zend_update_property_bool(console_ce_KeyEvent, obj, "ctrl", sizeof("ctrl") - 1, ctrl);
@@ -42,6 +48,7 @@ static void key_event_init(zend_object *obj, zend_object *key, const char *ch, s
 
 static PHP_METHOD(KeyEvent, __construct)
 {
+	(void) return_value;
 	zend_object *key = NULL;
 	zend_string *ch = NULL;
 	bool ctrl = 0, alt = 0, shift = 0;

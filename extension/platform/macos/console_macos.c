@@ -20,8 +20,8 @@
 
 static void macos_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
-	char tp_buf[64];
-	const char *term_program = posix_common_getenv("TERM_PROGRAM", tp_buf, sizeof(tp_buf)) ? tp_buf : NULL;
+	zend_string *term_program_z = posix_common_getenv("TERM_PROGRAM");
+	const char *term_program = term_program_z ? ZSTR_VAL(term_program_z) : NULL;
 
 	posix_common_get_capabilities(obj, caps);
 
@@ -37,6 +37,9 @@ static void macos_get_capabilities(console_object *obj, php_console_caps_t *caps
 			caps->color256 = true;
 			caps->true_color = false;
 		}
+	}
+	if (term_program_z) {
+		zend_string_release(term_program_z);
 	}
 }
 

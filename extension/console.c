@@ -29,20 +29,18 @@ ZEND_DECLARE_MODULE_GLOBALS(console)
  * dereference a NULL cache (config.m4 builds with
  * -DZEND_ENABLE_STATIC_TSRMLS_CACHE=1).
  */
-static void php_console_ginit(void *globals_ptr)
+static PHP_GINIT_FUNCTION(console)
 {
-	zend_console_globals *globals = (zend_console_globals *) globals_ptr;
-
 #if defined(ZTS) && defined(COMPILE_DL_CONSOLE)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
-	if (globals != NULL) {
-		memset(globals, 0, sizeof(*globals));
-	}
+	memset(console_globals, 0, sizeof(*console_globals));
 }
 
 PHP_MINIT_FUNCTION(console)
 {
+	(void) type;
+	(void) module_number;
 	php_console_register_enums();
 	php_console_register_interface();
 	php_console_register_capabilities_class();
@@ -53,11 +51,15 @@ PHP_MINIT_FUNCTION(console)
 
 PHP_MSHUTDOWN_FUNCTION(console)
 {
+	(void) type;
+	(void) module_number;
 	return SUCCESS;
 }
 
 PHP_RINIT_FUNCTION(console)
 {
+	(void) type;
+	(void) module_number;
 #if defined(ZTS) && defined(COMPILE_DL_CONSOLE)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
@@ -67,12 +69,15 @@ PHP_RINIT_FUNCTION(console)
 
 PHP_RSHUTDOWN_FUNCTION(console)
 {
+	(void) type;
+	(void) module_number;
 	php_console_rshutdown();
 	return SUCCESS;
 }
 
 PHP_MINFO_FUNCTION(console)
 {
+	(void) zend_module;
 	php_info_print_table_start();
 	php_info_print_table_header(2, "console support", "enabled");
 	php_info_print_table_row(2, "version", PHP_CONSOLE_VERSION);
@@ -105,7 +110,7 @@ zend_module_entry console_module_entry = {
 	PHP_MINFO(console),
 	PHP_CONSOLE_VERSION,
 	PHP_MODULE_GLOBALS(console),
-	php_console_ginit,
+	PHP_GINIT(console),
 	NULL, /* GSHUTDOWN */
 	NULL, /* post-deactivate */
 	STANDARD_MODULE_PROPERTIES_EX

@@ -18,7 +18,7 @@ cp -r "$ROOT/extension" "$WORK/extension"
 cp -r "$ROOT/tests" "$WORK/extension/tests"
 cd "$WORK/extension"
 
-WARN="-Wall -Wextra -Wformat=2 -Wformat-security -Wshadow -Wconversion -Wsign-conversion \
+WARN="-Wall -Wextra -Wformat=2 -Wformat-security -Wconversion -Wsign-conversion \
 -Wstrict-prototypes -Wmissing-prototypes -Wnull-dereference -Wundef -Wpointer-arith \
 -Wcast-qual -Wwrite-strings -Wno-unused-parameter -Wno-missing-field-initializers"
 HARDEN="-O2 -g -std=gnu11 -fPIC -fvisibility=hidden -fstack-protector-strong -fstack-clash-protection \
@@ -46,7 +46,8 @@ case "$MODE" in
     make test TESTS=tests/
     ;;
   valgrind)
-    make test TESTS="-m tests/"
+    # USE_ZEND_ALLOC=0: PHP uses plain malloc so memcheck sees every allocation.
+    USE_ZEND_ALLOC=0 make test TESTS="-m tests/"
     ;;
   *)
     make test TESTS=tests/

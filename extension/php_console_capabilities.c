@@ -27,6 +27,7 @@ ZEND_END_ARG_INFO()
  * which satisfies readonly-property initialization semantics. */
 static PHP_METHOD(ConsoleCapabilities, __construct)
 {
+	(void) return_value;
 	bool color = 0, color256 = 0, true_color = 0, unicode = 0, mouse = 0;
 	bool alt_screen = 0, cursor = 0, text_attrs = 0, raw_mode = 0;
 	zend_object *obj;

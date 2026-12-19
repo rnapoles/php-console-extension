@@ -122,10 +122,10 @@ static wchar_t *utf8_to_wide(const char *s)
 	if (s == NULL) return NULL;
 	wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
 	if (wlen <= 0) return NULL;
-	w = (wchar_t *) calloc((size_t) wlen, sizeof(wchar_t)); /* overflow-checked product */
+	w = (wchar_t *) safe_emalloc((size_t) wlen, sizeof(wchar_t), 0); /* overflow-checked, request-scoped */
 	if (!w) return NULL;
 	if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, wlen) <= 0) {
-		free(w);
+		efree(w);
 		return NULL;
 	}
 	w[wlen - 1] = L'\0';
@@ -153,7 +153,7 @@ static zend_string *wide_to_utf8(const wchar_t *w)
 
 static bool win_init(console_object *obj)
 {
-	win_backend_data *d = calloc(1, sizeof(win_backend_data));
+	win_backend_data *d = ecalloc(1, sizeof(win_backend_data));
 	CONSOLE_SCREEN_BUFFER_INFO info = {0};
 
 	if (!d) {
@@ -213,7 +213,7 @@ static void win_shutdown(console_object *obj)
 	if (d->vt_enabled) {
 		SetConsoleMode(d->h_out_primary, d->orig_out_mode);
 	}
-	free(d);
+	efree(d);
 	obj->backend_data = NULL;
 }
 
@@ -524,8 +524,16 @@ static void win_apply_color(console_object *obj, zend_long color, bool backgroun
 		} else {
 			return;
 		}
-		len = _snprintf(seq, sizeof(seq), "\x1b[%dm", code);
-		if (len > 0) win_vt_write(d, seq, (size_t) len);
+		/* code is 30..107: build "ESC [ <1-3 digits> m" by hand (no printf
+		 * family dependency, no symbol that may not be exported on Windows). */
+		len = 0;
+		seq[len++] = '\x1b';
+		seq[len++] = '[';
+		if (code >= 100) seq[len++] = (char) ('0' + (code / 100));
+		if (code >= 10) seq[len++] = (char) ('0' + ((code / 10) % 10));
+		seq[len++] = (char) ('0' + (code % 10));
+		seq[len++] = 'm';
+		win_vt_write(d, seq, (size_t) len);
 		return;
 	}
 
@@ -915,7 +923,7 @@ static void win_set_title(console_object *obj, const char *title)
 	(void) obj;
 	if (!w) return;
 	SetConsoleTitleW(w);
-	free(w);
+	efree(w);
 }
 
 static zend_string *win_get_title(console_object *obj)

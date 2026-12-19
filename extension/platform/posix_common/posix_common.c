@@ -13,6 +13,9 @@
 #include "php_console_object.h"
 #include "php_console_enums.h"
 #include "php_console_util.h"
+#include "php_console.h"
+#include "php_streams.h"
+#include "ext/standard/php_string.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -34,9 +37,60 @@ posix_backend_data *posix_common_data(console_object *obj)
 	return (posix_backend_data *) obj->backend_data;
 }
 
+/*
+ * Terminal I/O goes through PHP streams (dup of fd 0 / fd 1 opened with
+ * php://stdin and php://stdout) so it follows PHP's stream layer. Only the
+ * operations that have no stream equivalent -- termios, ioctl, poll, isatty
+ * -- use the raw descriptors, which refer to the same open file descriptions.
+ * The streams are request-scoped (CONSOLE_G) and closed in RSHUTDOWN.
+ */
+static php_stream *posix_stream(bool input)
+{
+	php_stream **slot = input ? &CONSOLE_G(term_in) : &CONSOLE_G(term_out);
+
+	if (*slot == NULL) {
+		php_stream *st = php_stream_open_wrapper(input ? "php://stdin" : "php://stdout",
+			input ? "rb" : "wb", 0, NULL);
+		if (st != NULL) {
+			if (input) {
+				/* Never buffer ahead: poll() and the termios modes must
+				 * see exactly the bytes that have been consumed. */
+				(void) php_stream_set_option(st, PHP_STREAM_OPTION_READ_BUFFER,
+					PHP_STREAM_BUFFER_NONE, NULL);
+			}
+#ifdef PHP_STREAM_FLAG_SUPPRESS_ERRORS
+			st->flags |= PHP_STREAM_FLAG_SUPPRESS_ERRORS;
+#endif
+			*slot = st;
+		}
+	}
+	return *slot;
+}
+
+/* Reads one byte from the terminal; false on EOF or error. */
+static bool posix_read_byte(unsigned char *out)
+{
+	php_stream *in = posix_stream(true);
+	int tries;
+
+	if (in == NULL) {
+		return false;
+	}
+	for (tries = 0; tries < 8; tries++) {
+		ssize_t n = php_stream_read(in, (char *) out, 1);
+		if (n > 0) {
+			return true;
+		}
+		if (n == 0 || errno != EINTR) {
+			return false;
+		}
+	}
+	return false;
+}
+
 bool posix_common_write(const char *data, size_t len)
 {
-	ssize_t written;
+	php_stream *out;
 	size_t total = 0;
 	int stalls = 0;
 
@@ -46,80 +100,78 @@ bool posix_common_write(const char *data, size_t len)
 	if (data == NULL) {
 		return false;
 	}
+	out = posix_stream(false);
+	if (out == NULL) {
+		return false;
+	}
 	while (total < len) {
-		written = write(STDOUT_FILENO, data + total, len - total);
-		if (written < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			if ((errno == EAGAIN || errno == EWOULDBLOCK) && stalls++ < 50) {
-				/* Non-blocking stdout: wait (bounded) instead of dropping the
-				 * tail of an escape sequence, which would corrupt the terminal. */
-				struct pollfd pfd;
-				pfd.fd = STDOUT_FILENO;
-				pfd.events = POLLOUT;
-				pfd.revents = 0;
-				(void) poll(&pfd, 1, 100);
-				continue;
-			}
+		ssize_t written = php_stream_write(out, data + total, len - total);
+		if (written > 0) {
+			total += (size_t) written;
+			continue;
+		}
+		/* 0 / -1: non-blocking stdout (EAGAIN) or an interrupted call. Wait
+		 * (bounded) instead of dropping the tail of an escape sequence. */
+		if (stalls++ >= 50) {
 			break;
 		}
-		if (written == 0) {
-			break;
+		{
+			struct pollfd pfd;
+			pfd.fd = STDOUT_FILENO;
+			pfd.events = POLLOUT;
+			pfd.revents = 0;
+			(void) poll(&pfd, 1, 100);
 		}
-		total += (size_t) written;
 	}
 	return total == len;
 }
 
-bool posix_common_getenv(const char *name, char *buf, size_t size)
+/* Returns a request-scoped copy of an environment variable or NULL if it is
+ * unset. The read happens under the TSRM environment lock in ZTS builds, the
+ * same protection PHP's own getenv() uses against a concurrent putenv(). */
+zend_string *posix_common_getenv(const char *name)
 {
 	const char *value;
-	bool found;
+	zend_string *copy = NULL;
 
-	if (size == 0) {
-		return false;
+	if (name == NULL) {
+		return NULL;
 	}
-	buf[0] = '\0';
-
 #if defined(ZTS) && PHP_VERSION_ID >= 80100
 	tsrm_env_lock();
 #endif
 	value = getenv(name);
-	found = value != NULL;
-	if (found) {
-		int n = snprintf(buf, size, "%s", value);
-		if (n < 0 || (size_t) n >= size) {
-			/* Value does not fit: treat as unset rather than use a prefix. */
-			buf[0] = '\0';
-			found = false;
-		}
+	if (value != NULL) {
+		copy = zend_string_init(value, strlen(value), 0);
 	}
 #if defined(ZTS) && PHP_VERSION_ID >= 80100
 	tsrm_env_unlock();
 #endif
-	return found;
+	return copy;
 }
 
 /* `fmt` must be a literal (all callers are). Output that would be truncated is
  * dropped entirely, never written half-formed, and reported as false. */
 bool posix_common_writef(const char *fmt, ...)
 {
-	char buf[128] = {0};
+	char *buf = NULL;
 	va_list args;
-	int n;
+	size_t n;
+	bool ok;
 
 	if (fmt == NULL) {
 		return false;
 	}
 	va_start(args, fmt);
-	n = vsnprintf(buf, sizeof(buf), fmt, args);
+	n = vspprintf(&buf, 0, fmt, args); /* emalloc'd, exactly sized: no truncation */
 	va_end(args);
 
-	if (n <= 0 || (size_t) n >= sizeof(buf)) {
+	if (buf == NULL) {
 		return false;
 	}
-	return posix_common_write(buf, (size_t) n);
+	ok = n > 0 && posix_common_write(buf, n);
+	efree(buf);
+	return ok;
 }
 
 /* ------------------------------------------------------------------ */
@@ -178,19 +230,21 @@ void posix_common_clear_to_bos(console_object *obj)       { (void) obj; posix_co
 /* Parses a COLUMNS/LINES style variable; only 1..32767 is accepted. */
 static bool posix_env_dimension(const char *name, int *out)
 {
-	char buf[16];
-	char *end;
-	long v;
+	zend_string *value = posix_common_getenv(name);
+	char *end = NULL;
+	zend_long v;
+	bool ok;
 
-	if (!posix_common_getenv(name, buf, sizeof(buf))) {
+	if (value == NULL) {
 		return false;
 	}
-	v = strtol(buf, &end, 10);
-	if (end == buf || *end != '\0' || v < 1 || v > 32767) {
-		return false;
+	v = ZEND_STRTOL(ZSTR_VAL(value), &end, 10);
+	ok = end != ZSTR_VAL(value) && *end == '\0' && v >= 1 && v <= CONSOLE_MAX_COORD;
+	if (ok) {
+		*out = (int) v;
 	}
-	*out = (int) v;
-	return true;
+	zend_string_release(value);
+	return ok;
 }
 
 bool posix_common_get_size(console_object *obj, int *width, int *height)
@@ -286,12 +340,8 @@ static zend_long posix_utf8_finish(console_object *obj, unsigned char c)
 	else { return 0xFFFD; }
 
 	while (extra-- > 0) {
-		unsigned char cc;
-		ssize_t n;
-		do {
-			n = read(STDIN_FILENO, &cc, 1);
-		} while (n < 0 && errno == EINTR);
-		if (n <= 0) {
+		unsigned char cc = 0;
+		if (!posix_read_byte(&cc)) {
 			return 0xFFFD;
 		}
 		if ((cc & 0xC0) != 0x80) {
@@ -313,22 +363,14 @@ static zend_long posix_utf8_finish(console_object *obj, unsigned char c)
 zend_long posix_common_read_char(console_object *obj)
 {
 	posix_backend_data *data = posix_common_data(obj);
-	unsigned char c;
-	ssize_t n;
-
+	unsigned char c = 0;
 	zend_long result;
 
 	if (data && data->pushback >= 0) {
 		c = (unsigned char) data->pushback;
 		data->pushback = -1;
-	} else {
-		do {
-			n = read(STDIN_FILENO, &c, 1);
-		} while (n < 0 && errno == EINTR);
-
-		if (n <= 0) {
-			return -1;
-		}
+	} else if (!posix_read_byte(&c)) {
+		return -1;
 	}
 
 	result = posix_utf8_finish(obj, c);
@@ -423,11 +465,9 @@ bool posix_common_read_event(console_object *obj, console_key_event_t *ev)
 	{
 		unsigned char seq[8] = {0};
 		int len = 0;
-		unsigned char b;
-		ssize_t n;
+		unsigned char b = 0;
 
-		do { n = read(STDIN_FILENO, &b, 1); } while (n < 0 && errno == EINTR);
-		if (n <= 0) {
+		if (!posix_read_byte(&b)) {
 			ev->key = CONSOLE_KEY_ESCAPE;
 			return true;
 		}
@@ -454,8 +494,7 @@ bool posix_common_read_event(console_object *obj, console_key_event_t *ev)
 		/* Read the rest of the sequence: digits/';' then a final letter/~ */
 		while (len < (int) sizeof(seq) - 1) {
 			if (!posix_wait_readable(STDIN_FILENO, 50)) break;
-			do { n = read(STDIN_FILENO, &b, 1); } while (n < 0 && errno == EINTR);
-			if (n <= 0) break;
+			if (!posix_read_byte(&b)) break;
 			seq[len++] = b;
 			if (isalpha(b) || b == '~') break;
 		}
@@ -676,7 +715,11 @@ bool posix_common_get_cursor_position(console_object *obj, int *x, int *y)
 
 	while (i < sizeof(buf) - 1) {
 		if (!posix_wait_readable(STDIN_FILENO, 200)) break;
-		if (read(STDIN_FILENO, buf + i, 1) <= 0) break;
+		{
+			unsigned char ch = 0;
+			if (!posix_read_byte(&ch)) break;
+			buf[i] = (char) ch;
+		}
 		if (buf[i] == 'R') { i++; break; }
 		i++;
 	}
@@ -727,11 +770,14 @@ void posix_common_hide_cursor(console_object *obj) { (void) obj; posix_common_wr
 
 void posix_common_get_capabilities(console_object *obj, php_console_caps_t *caps)
 {
-	char term_buf[64], colorterm_buf[64], lang_buf[64], ci_buf[16];
-	const char *term = posix_common_getenv("TERM", term_buf, sizeof(term_buf)) ? term_buf : NULL;
-	const char *colorterm = posix_common_getenv("COLORTERM", colorterm_buf, sizeof(colorterm_buf)) ? colorterm_buf : NULL;
-	const char *lang = posix_common_getenv("LANG", lang_buf, sizeof(lang_buf)) ? lang_buf : NULL;
-	const char *ci = posix_common_getenv("CI", ci_buf, sizeof(ci_buf)) ? ci_buf : NULL;
+	zend_string *term_z = posix_common_getenv("TERM");
+	zend_string *colorterm_z = posix_common_getenv("COLORTERM");
+	zend_string *lang_z = posix_common_getenv("LANG");
+	zend_string *ci_z = posix_common_getenv("CI");
+	const char *term = term_z ? ZSTR_VAL(term_z) : NULL;
+	const char *colorterm = colorterm_z ? ZSTR_VAL(colorterm_z) : NULL;
+	const char *lang = lang_z ? ZSTR_VAL(lang_z) : NULL;
+	const char *ci = ci_z ? ZSTR_VAL(ci_z) : NULL;
 	bool is_tty = isatty(STDOUT_FILENO);
 	(void) obj;
 
@@ -741,19 +787,23 @@ void posix_common_get_capabilities(console_object *obj, php_console_caps_t *caps
 		/* No usable terminal: everything stays false except what is
 		 * architecturally possible (raw mode toggling itself). */
 		caps->raw_mode = isatty(STDIN_FILENO);
-		return;
+	} else {
+		caps->color = is_tty && !(ci && *ci);
+		caps->color256 = caps->color && (strstr(term, "256color") != NULL || (colorterm && *colorterm));
+		caps->true_color = caps->color && colorterm &&
+			(strcmp(colorterm, "truecolor") == 0 || strcmp(colorterm, "24bit") == 0);
+		caps->unicode = lang && (strstr(lang, "UTF-8") != NULL || strstr(lang, "utf8") != NULL);
+		caps->cursor = caps->color;
+		caps->text_attributes = caps->color;
+		caps->alternate_screen = caps->color && strstr(term, "dumb") == NULL;
+		caps->mouse = caps->color; /* best-effort: most modern terminals support X11 mouse reporting */
+		caps->raw_mode = isatty(STDIN_FILENO);
 	}
 
-	caps->color = is_tty && !(ci && *ci);
-	caps->color256 = caps->color && (strstr(term, "256color") != NULL || (colorterm && *colorterm));
-	caps->true_color = caps->color && colorterm &&
-		(strcmp(colorterm, "truecolor") == 0 || strcmp(colorterm, "24bit") == 0);
-	caps->unicode = lang && (strstr(lang, "UTF-8") != NULL || strstr(lang, "utf8") != NULL);
-	caps->cursor = caps->color;
-	caps->text_attributes = caps->color;
-	caps->alternate_screen = caps->color && strstr(term, "dumb") == NULL;
-	caps->mouse = caps->color; /* best-effort: most modern terminals support X11 mouse reporting */
-	caps->raw_mode = isatty(STDIN_FILENO);
+	if (term_z) zend_string_release(term_z);
+	if (colorterm_z) zend_string_release(colorterm_z);
+	if (lang_z) zend_string_release(lang_z);
+	if (ci_z) zend_string_release(ci_z);
 }
 
 bool posix_common_is_interactive(console_object *obj)

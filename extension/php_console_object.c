@@ -94,6 +94,8 @@ console_object *php_console_get_instance(void)
 void php_console_rinit(void)
 {
 	CONSOLE_G(initialized) = false;
+	CONSOLE_G(term_in) = NULL;
+	CONSOLE_G(term_out) = NULL;
 	memset(&CONSOLE_G(state), 0, sizeof(console_object));
 }
 
@@ -105,6 +107,21 @@ void php_console_rshutdown(void)
 			obj->backend->shutdown(obj);
 		}
 		CONSOLE_G(initialized) = false;
+	}
+
+	/* Close the terminal streams after the backend's final writes. Setting
+	 * the slots to NULL first keeps a re-entrant call harmless. */
+	{
+		php_stream *in = CONSOLE_G(term_in);
+		php_stream *out = CONSOLE_G(term_out);
+		CONSOLE_G(term_in) = NULL;
+		CONSOLE_G(term_out) = NULL;
+		if (out != NULL) {
+			php_stream_close(out);
+		}
+		if (in != NULL) {
+			php_stream_close(in);
+		}
 	}
 }
 
@@ -370,80 +387,26 @@ static PHP_METHOD(Console, keyAvailable)
 /* ------------------------------------------------------------------ */
 
 /*
- * Growable byte buffer for readLine()/readPassword(). It uses libc
- * malloc/free (never bails out on failure, unlike emalloc) so that a
- * password can always be wiped before the memory is released, and it never
- * grows beyond CONSOLE_LINE_MAX.
+ * Shared by readLine()/readPassword(): reads until \n, \r or EOF.
+ *
+ * The line is accumulated in a request-scoped zend_string that grows by
+ * doubling (capped at CONSOLE_LINE_MAX). For passwords every superseded copy
+ * and the final scratch copy are wiped before release. Allocation failure is
+ * a PHP bailout (memory_limit); it is intercepted with zend_try so the
+ * scratch buffer is wiped before the fatal error continues.
+ *
+ * Returns NULL (-> PHP null) on immediate EOF; NULL with a pending exception
+ * on error (echo cannot be disabled, line too long).
  */
-typedef struct {
-	char  *data;
-	size_t len;
-	size_t cap;
-} console_line_buf;
-
-static void console_line_buf_free(console_line_buf *b, bool wipe)
-{
-	if (b->data != NULL) {
-		if (wipe) {
-			console_secure_wipe(b->data, b->cap);
-		}
-		free(b->data);
-	}
-	b->data = NULL;
-	b->len = 0;
-	b->cap = 0;
-}
-
-/* Ensures room for `extra` more bytes. Returns false on size-cap violation,
- * arithmetic overflow or allocation failure (the buffer is left intact). */
-static bool console_line_buf_reserve(console_line_buf *b, size_t extra, bool wipe)
-{
-	size_t need, newcap;
-	char *tmp;
-
-	if (extra > CONSOLE_LINE_MAX - b->len) {
-		return false;
-	}
-	need = b->len + extra;
-	if (need <= b->cap) {
-		return true;
-	}
-
-	newcap = b->cap != 0 ? b->cap : 128;
-	while (newcap < need) {
-		newcap = (newcap > CONSOLE_LINE_MAX / 2) ? CONSOLE_LINE_MAX : newcap * 2;
-	}
-
-	tmp = malloc(newcap);
-	if (tmp == NULL) {
-		return false;
-	}
-	if (b->len != 0) {
-		memcpy(tmp, b->data, b->len);
-	}
-	if (b->data != NULL) {
-		if (wipe) {
-			console_secure_wipe(b->data, b->cap); /* old copy of the secret */
-		}
-		free(b->data);
-	}
-	b->data = tmp;
-	b->cap = newcap;
-	return true;
-}
-
-/* Shared by readLine()/readPassword(): reads until \n, \r or EOF.
- * Returns NULL (-> PHP null) on immediate EOF with no data read, and NULL
- * with a pending exception on error (echo cannot be disabled, line too long,
- * out of memory). Passwords are wiped from every temporary copy. */
 static zend_string *console_read_line_impl(console_object *obj, bool is_password)
 {
-	console_line_buf buf = {0};
-	zend_string *result = NULL;
-	zend_long c = 0;
-	bool got_any = false;
-	bool restore_echo = false;
-	bool failed = false;
+	zend_string *volatile scratch = NULL;
+	zend_string *volatile result = NULL;
+	volatile size_t len = 0;
+	volatile bool got_any = false;
+	volatile bool too_long = false;
+	volatile bool bailed = false;
+	volatile bool restore_echo = false;
 
 	if (is_password) {
 		if (obj->backend->disable_echo && obj->backend->disable_echo(obj)) {
@@ -458,47 +421,82 @@ static zend_string *console_read_line_impl(console_object *obj, bool is_password
 		}
 	}
 
-	while (obj->backend->read_char && (c = obj->backend->read_char(obj)) >= 0) {
-		char enc[4] = {0};
-		size_t n;
+	zend_try {
+		zend_long c = 0;
 
-		got_any = true;
-		if (c == '\n' || c == '\r') {
-			break;
-		}
-		n = console_utf8_encode(c, enc); /* never emits invalid UTF-8 */
-		if (!console_line_buf_reserve(&buf, n, is_password)) {
-			failed = true;
-		} else {
-			memcpy(buf.data + buf.len, enc, n);
-			buf.len += n;
+		while (obj->backend->read_char && (c = obj->backend->read_char(obj)) >= 0) {
+			char enc[4] = {0};
+			size_t n;
+
+			got_any = true;
+			if (c == '\n' || c == '\r') {
+				break;
+			}
+			n = console_utf8_encode(c, enc); /* never emits invalid UTF-8 */
+
+			if (n > CONSOLE_LINE_MAX - len) {
+				too_long = true;
+			} else {
+				size_t need = len + n;
+				if (scratch == NULL || need > ZSTR_LEN(scratch)) {
+					size_t cap = scratch == NULL ? 128 : ZSTR_LEN(scratch);
+					zend_string *grown;
+
+					while (cap < need) {
+						cap = (cap > CONSOLE_LINE_MAX / 2) ? CONSOLE_LINE_MAX : cap * 2;
+					}
+					grown = zend_string_alloc(cap, 0); /* may bail out: handled below */
+					if (scratch != NULL) {
+						memcpy(ZSTR_VAL(grown), ZSTR_VAL(scratch), len);
+						if (is_password) {
+							console_secure_wipe(ZSTR_VAL(scratch), ZSTR_LEN(scratch));
+						}
+						zend_string_efree(scratch);
+					}
+					scratch = grown;
+				}
+				memcpy(ZSTR_VAL(scratch) + len, enc, n);
+				len += n;
+			}
+			if (is_password) {
+				console_secure_wipe(enc, sizeof(enc));
+			}
+			if (too_long) {
+				break;
+			}
 		}
 		if (is_password) {
-			console_secure_wipe(enc, sizeof(enc));
+			console_secure_wipe(&c, sizeof(c));
 		}
-		if (failed) {
-			break;
+
+		if (!too_long && got_any) {
+			result = zend_string_init(scratch != NULL ? ZSTR_VAL(scratch) : "", len, 0);
 		}
-	}
-	if (is_password) {
-		console_secure_wipe(&c, sizeof(c));
-	}
+	} zend_catch {
+		bailed = true;
+	} zend_end_try();
 
 	if (restore_echo && obj->backend->enable_echo) {
 		(void) obj->backend->enable_echo(obj);
 	}
 
-	if (failed) {
-		console_line_buf_free(&buf, is_password);
-		zend_throw_exception(zend_ce_exception,
-			"Input line is too long or memory could not be allocated", 0);
-		return NULL;
+	if (scratch != NULL) {
+		if (is_password) {
+			console_secure_wipe(ZSTR_VAL(scratch), ZSTR_LEN(scratch));
+		}
+		zend_string_efree(scratch);
+		scratch = NULL;
 	}
 
-	if (got_any) {
-		result = zend_string_init(buf.data != NULL ? buf.data : "", buf.len, 0);
+	if (bailed) {
+		zend_bailout(); /* propagate the fatal error (e.g. memory_limit) */
 	}
-	console_line_buf_free(&buf, is_password);
+
+	if (too_long) {
+		zend_throw_exception(zend_ce_exception,
+			"Input line is too long (limit is 1048576 bytes)", 0);
+		return NULL;
+	}
 	return result;
 }
 
@@ -758,6 +756,7 @@ static PHP_METHOD(Console, isInteractive)
 
 static PHP_METHOD(Console, write)
 {
+	(void) return_value;
 	zend_string *text;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -769,6 +768,7 @@ static PHP_METHOD(Console, write)
 
 static PHP_METHOD(Console, writeLine)
 {
+	(void) return_value;
 	zend_string *text;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -781,6 +781,7 @@ static PHP_METHOD(Console, writeLine)
 
 static PHP_METHOD(Console, flush)
 {
+	(void) return_value;
 	ZEND_PARSE_PARAMETERS_NONE();
 	sapi_flush();
 }
@@ -836,6 +837,13 @@ static PHP_METHOD(Console, setTitle)
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_STR(title)
 	ZEND_PARSE_PARAMETERS_END();
+
+	/* The title reaches C-string terminal/OS APIs: reject embedded NULs
+	 * instead of silently truncating or stripping them. */
+	if (UNEXPECTED(ZSTR_LEN(title) != strlen(ZSTR_VAL(title)))) {
+		zend_argument_value_error(1, "must not contain any null bytes");
+		RETURN_THROWS();
+	}
 
 	CONSOLE_REQUIRE(obj->backend->set_title, "setTitle()");
 	{

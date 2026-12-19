@@ -37,12 +37,17 @@ extern zend_module_entry console_module_entry;
 #include "TSRM.h"
 #endif
 
+#include "php_streams.h"
 #include "php_console_backend.h"
 #include "php_console_object.h"
 
 ZEND_BEGIN_MODULE_GLOBALS(console)
 	console_object state;
 	bool initialized;
+	/* Request-scoped terminal streams (POSIX backends): dup of fd 0/1 opened
+	 * through php://stdin and php://stdout, closed in RSHUTDOWN. */
+	php_stream *term_in;
+	php_stream *term_out;
 ZEND_END_MODULE_GLOBALS(console)
 
 ZEND_EXTERN_MODULE_GLOBALS(console)
