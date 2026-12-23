@@ -99,7 +99,7 @@
     <api>alpha</api>
    </stability>
    <date>2026-12-16</date>
-   <license>PHP-3.01</license>
+   <license>LGPL-3.0-or-later</license>
    <notes>
     First packaged release.
    </notes>
